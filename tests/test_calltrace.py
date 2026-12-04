@@ -16,6 +16,24 @@ def reply(k, output):
                       "output_tokens_details": {"reasoning_tokens": 5}}}
 
 
+def test_headless_start_continues_trace_written_by_previous_owner(tmp_path):
+    from fakes import FakeResponses
+    from freehand.runtime.agent import Agent
+
+    server = FakeResponses([[say("first")], [say("second")]])
+    try:
+        h = make_session(tmp_path, server.url)
+        previous, next_owner = Agent(h), Agent(h)
+        assert previous.run() == 0
+        assert next_owner.run() == 0
+    finally:
+        server.close()
+
+    trace = calltrace.Reader(calltrace.trace_dir(h))
+    assert sorted(trace.requests) == [1, 2]
+    assert [trace.body(n) for n in (1, 2)] == server.requests
+
+
 def test_requests_are_rebuilt_exactly_failures_kept_and_edits_name_what_they_cut(tmp_path):
     sent: list[bytes] = []
     edit = ("python3 -c \"import json,sys; p=sys.argv[1]; d=json.load(open(p)); d['items']=d['items'][:1]; "

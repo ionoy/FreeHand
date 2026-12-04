@@ -31,7 +31,6 @@ import os
 import random
 import re
 import shutil
-import signal
 import socket
 import ssl
 import subprocess
@@ -45,24 +44,23 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-try:
-    import fcntl
-except ImportError:
-    fcntl = None  # type: ignore[assignment]
-
 try:                                   # imported as freehand.runtime.agent
     from . import auth as _auth
+    from .file_lock import FileLockBusy, file_lock
     from . import providers as _providers
     from . import compaction as _compaction
     from . import progress as _progress
+    from . import shell as _shell
     from . import shellenv as _shellenv
     from . import calltrace as _trace
 except ImportError:                    # run as a script (container mode): its own directory holds the siblings
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import auth as _auth  # noqa: E402
+    from file_lock import FileLockBusy, file_lock  # noqa: E402
     import providers as _providers  # noqa: E402
     import compaction as _compaction  # noqa: E402
     import progress as _progress  # noqa: E402
+    import shell as _shell  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
     import calltrace as _trace  # noqa: E402
 # Re-exported: the stream helpers live with the providers.
@@ -242,8 +240,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "max_output_tokens": "cap on output tokens per model call; null = no cap",
         "parallel_tool_calls": "whether the model may emit several tool calls in one turn (they run in order)",
         "keep_reasoning_items": "keep encrypted reasoning items in the transcript (continuity of reasoning across turns)",
-        "workdir": "cwd of bash and the base for relative paths",
-        "bash_timeout_s": "default seconds before a bash command is killed (bash may pass timeout_s per call)",
+        "workdir": "cwd of the command tool and the base for relative paths",
+        "bash_timeout_s": "default seconds before a shell command is killed (the tool may pass timeout_s per call)",
         "tool_output_max_chars": "a tool result longer than this is truncated in the middle in the transcript; "
                                  "the full text is saved under log/outputs/",
         "image_max_bytes": "largest image file attached from the person's message (pasted, dropped or named)",
@@ -270,8 +268,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
 }
 
 def tool_specs(user: str = "root") -> list[dict[str, Any]]:
-    """The one tool, bash. Its description names the account commands run as (root in most task containers)."""
+    """The platform's shell tool. Its description names the account commands run as."""
     specs = _tool_specs(user)
+    examples = ("Get-ChildItem -Filter *.tmp -Recurse | Remove-Item → 'Find and delete temporary files recursively'."
+                if _shell.TOOL_NAME == "powershell" else
+                "find . -name '*.tmp' -delete → 'Find and delete temporary files recursively'; "
+                "git reset --hard origin/main → 'Discard all local changes and match remote main'; "
+                "curl -s url | jq '.data[]' → 'Fetch JSON from URL and extract data array elements'.")
     params = specs[0]["parameters"]
     params["properties"]["description"] = {
         "type": "string",
@@ -285,9 +288,7 @@ def tool_specs(user: str = "root") -> list[dict[str, Any]]:
             "ls → 'List files in current directory'; git status → 'Show working tree status'; "
             "npm install → 'Install package dependencies'. "
             "For commands harder to parse at a glance (pipes, obscure flags, etc.), add enough context to "
-            "clarify what they do: find . -name '*.tmp' -delete → 'Find and delete temporary files recursively'; "
-            "git reset --hard origin/main → 'Discard all local changes and match remote main'; "
-            "curl -s url | jq '.data[]' → 'Fetch JSON from URL and extract data array elements'."
+            f"clarify what they do: {examples}"
         ),
     }
     params["required"].append("description")
@@ -295,15 +296,22 @@ def tool_specs(user: str = "root") -> list[dict[str, Any]]:
 
 
 def _tool_specs(user: str) -> list[dict[str, Any]]:
-    return [
-    {
-        "type": "function",
-        "name": "bash",
-        "description": (
+    if _shell.TOOL_NAME == "powershell":
+        description = (
+            f"Run a PowerShell command (pwsh) as {user} in the workdir from config.json. Returns combined "
+            "stdout+stderr and the exit code. The process tree is killed after timeout_s seconds (default from config.json)."
+        )
+    else:
+        description = (
             f"Run a bash command (bash -lc) as {user} in the workdir from config.json. Returns combined stdout+stderr and the "
             "exit code; the process group is killed after timeout_s seconds (default from config.json). For a job that "
             "should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later."
-        ),
+        )
+    return [
+    {
+        "type": "function",
+        "name": _shell.TOOL_NAME,
+        "description": description,
         "parameters": {
             "type": "object",
             "properties": {
@@ -340,7 +348,14 @@ def write_json(path: Path, data: Any) -> bytes:
     raw = (json.dumps(data, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_bytes(raw)
-    os.replace(tmp, path)
+    for delay in (0.01, 0.02, 0.04, 0.08, 0.16, 0):
+        try:
+            os.replace(tmp, path)
+            break
+        except PermissionError as exc:
+            if not delay or getattr(exc, "winerror", None) not in (5, 32):
+                raise
+            time.sleep(delay)
     return raw
 
 
@@ -362,7 +377,7 @@ def image_part(data: bytes) -> dict[str, Any] | None:
             "detail": "auto"}
 
 
-REQUIRED_ARGS = {"bash": ("command",)}
+REQUIRED_ARGS = {_shell.TOOL_NAME: ("command",)}
 NO_RESULT = "[harness] this tool call has no result: the agent process stopped before it returned"
 # The APIs' answers to a tool call without a result (Messages, Responses, Chat Completions).
 UNPAIRED = re.compile(r"`tool_use` ids were found without `tool_result` blocks|No tool output found for function call|"
@@ -377,9 +392,9 @@ def invalid_arguments(name: str | None, args: Any) -> str | None:
     missing = [k for k in REQUIRED_ARGS.get(str(name), ()) if not isinstance(args.get(k), str)]
     if missing:
         return f"{name}: missing or invalid argument(s) {', '.join(missing)}; nothing was run. Received: {json.dumps(args)[:500]}"
-    t = args.get("timeout_s") if name == "bash" else None
+    t = args.get("timeout_s") if name == _shell.TOOL_NAME else None
     if t is not None and not (isinstance(t, (int, float)) or (isinstance(t, str) and t.strip().isdigit())):
-        return "bash: timeout_s must be a number of seconds; nothing was run"
+        return f"{name}: timeout_s must be a number of seconds; nothing was run"
     return None
 
 
@@ -731,7 +746,7 @@ class Agent:
         self._pending_summaries: list[str] = []
         self._cancel = threading.Event()     # set by cancel() from another thread; checked at every step
         self._cancel_lock = threading.Lock() # synchronizes cancel() with _proc / _abort registration
-        self._proc: subprocess.Popen | None = None    # the running bash command, so cancel() can kill it
+        self._proc: _shell.CommandProcess | None = None
         self._resp: Any = None                         # the open model response, so cancel() can cut it
         self._abort: Callable[[], None] | None = None  # cuts the active network socket even before headers arrive
         self._steer: Any = None                        # while a steerable call runs: sends a message into it
@@ -740,7 +755,7 @@ class Agent:
         self._ws_off = False                           # the service refused WebSocket mode: HTTP for the session
         self._inbox: list[tuple[str, list[dict[str, Any]]]] = []  # keep each message paired with its images
         self._inbox_lock = threading.Lock()
-        self.trace = _trace.Trace(_trace.trace_dir(root))   # what each call sent and got back; out of the model's view
+        self._call_trace: _trace.Trace | None = None
         self._req: int | None = None                    # the request being sent in this attempt (trace number)
         self._summary = ""                              # the reasoning summary part being streamed
         self._compacting = False
@@ -760,6 +775,12 @@ class Agent:
     @property
     def tools(self) -> list[dict[str, Any]]:
         return tool_specs(self.user)
+
+    @property
+    def trace(self) -> _trace.Trace:
+        if self._call_trace is None:
+            self._call_trace = _trace.Trace(_trace.trace_dir(self.h))
+        return self._call_trace
 
     # ---- files -------------------------------------------------------------------------------------------------- #
     def log(self, msg: str) -> None:
@@ -796,12 +817,9 @@ class Agent:
         """Stop the running turn: cut the model response, kill the running command; submit() raises Cancelled."""
         with self._cancel_lock:
             self._cancel.set()
-            proc, resp, abort = self._proc, self._resp, self._abort
-        if proc is not None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
+            if self._proc is not None:
+                self._proc.stop()
+            resp, abort = self._resp, self._abort
         if abort is not None:
             try:
                 abort()
@@ -916,7 +934,7 @@ class Agent:
         # The prompt names the transcript by its real path, wherever this session lives, and an image in the words of
         # the API whose format transcript.json is in.
         self.prompt = (raw.decode("utf-8").replace("{transcript_path}", str(self.h / "transcript.json"))
-                       .replace("{image_part}", self.provider.image_part))
+                       .replace("{image_part}", self.provider.image_part).replace("{shell_tool}", _shell.TOOL_NAME))
         if self.cfg.get("progress_updates") is True:
             self.prompt += _progress.PROMPT
 
@@ -1488,14 +1506,16 @@ class Agent:
         while gate is not None and not gate.wait(0.2):   # no command before the snapshot it could be undone to
             self._check_cancel()
         cmd = str(args.get("command") or "")
+        tool = _shell.TOOL_NAME
         raw_timeout = args.get("timeout_s") if args.get("timeout_s") is not None else (
             self.cfg.get("bash_timeout_s") or 120)
         try:
             timeout = int(float(raw_timeout))
-        except (TypeError, ValueError):
-            return f"bash: timeout_s must be a number of seconds, got {json.dumps(raw_timeout)[:200]}; the command was not run"
+        except (TypeError, ValueError, OverflowError):
+            return (f"{tool}: timeout_s must be a number of seconds, got {json.dumps(raw_timeout)[:200]}; "
+                    "the command was not run")
         if timeout < 1 or timeout > 86400:
-            return f"bash: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"
+            return f"{tool}: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"
         cwd = self.cfg.get("workdir") or "/app"
         Path(cwd).mkdir(parents=True, exist_ok=True)
         outfile = self.out_path(k)
@@ -1504,43 +1524,33 @@ class Agent:
         if self.pre_bash_hook:
             blocked = self.pre_bash_hook(cmd)
             if blocked:
-                return f"bash: blocked by hook: {blocked}"
+                return f"{tool}: blocked by hook: {blocked}"
         t1 = now()
-        shell = shutil.which("bash") or shutil.which("sh") or "bash"
         with open(outfile, "wb") as f:
             f.write(f"$ {cmd}\n".encode())
             f.flush()
-            argv = [shell, "-lc", cmd]
-            p = subprocess.Popen(argv, cwd=cwd, stdout=f, stderr=subprocess.STDOUT,
-                                 stdin=subprocess.DEVNULL, start_new_session=True, env=env)
-            with self._cancel_lock:
-                self._proc = p
-                cancelled = self._cancel.is_set()
-            if cancelled:
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
-            killed = False
-            try:
-                rc = p.wait(timeout=timeout)
-            except KeyboardInterrupt:          # the person interrupted: the command's own session never sees Ctrl-C
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                p.wait()
-                raise
-            except subprocess.TimeoutExpired:
-                killed = True
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                rc = p.wait()
-            finally:
+            self._check_cancel()
+            with _shell.command_process(cmd, cwd=cwd, stdout=f, env=env) as process:
+                p, stop = process
                 with self._cancel_lock:
-                    self._proc = None
+                    self._proc = process
+                    cancelled = self._cancel.is_set()
+                killed = False
+                try:
+                    if cancelled:
+                        stop()
+                    rc = p.wait(timeout=timeout)
+                except KeyboardInterrupt:
+                    stop()
+                    p.wait()
+                    raise
+                except subprocess.TimeoutExpired:
+                    killed = True
+                    stop()
+                    rc = p.wait()
+                finally:
+                    with self._cancel_lock:
+                        self._proc = None
         self._check_cancel()                   # cancel() killed it: the turn ends, the output is not shown to the model
         dur = now() - t1
         if self.post_bash_hook:
@@ -1559,8 +1569,11 @@ class Agent:
         text = raw.decode("utf-8", errors="replace")
         prefix = f"$ {cmd}\n"
         text = text[len(prefix):] if text.startswith(prefix) else text
+        if os.name == "nt":
+            text = text.replace("\r\n", "\n")
         self.meta["bash_calls"] += 1
-        self.journal("tool_result", tool="bash", exit_code=rc, killed=killed, duration_s=round(dur, 1), chars=len(text), output=str(outfile))
+        self.journal("tool_result", tool=tool, exit_code=rc, killed=killed, duration_s=round(dur, 1),
+                     chars=len(text), output=str(outfile))
         shown = truncate_middle(text, int(self.cfg.get("tool_output_max_chars") or 40000), str(outfile))
         tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
         return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
@@ -1568,19 +1581,12 @@ class Agent:
     @contextlib.contextmanager
     def _session_lock(self) -> Iterator[None]:
         """Advisory lock per session directory so two processes (e.g. CLI and Web) cannot corrupt one session."""
-        if fcntl is None:
-            yield
-            return
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        with open(self.state_dir / "session.lock", "a+") as f:
-            try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise SessionBusy(f"session {self.h.name} is already running in another Freehand process") from None
-            try:
+        try:
+            with file_lock(self.state_dir / "session.lock", blocking=False):
                 yield
-            finally:
-                fcntl.flock(f, fcntl.LOCK_UN)
+        except FileLockBusy:
+            raise SessionBusy(f"session {self.h.name} is already running in another Freehand process") from None
 
     # ---- loop ----------------------------------------------------------------------------------------------------------- #
     def status_line(self) -> str:
@@ -1603,6 +1609,7 @@ class Agent:
 
     def start(self) -> bool:
         """Load state, config and prompt. Returns whether an earlier run of this session was resumed."""
+        self._call_trace = None
         resumed = self.load_state()
         self.load_config()
         previous = getattr(self, "provider", None)
@@ -1618,19 +1625,21 @@ class Agent:
     def run(self) -> int:
         """Headless: work on task.md until the model replies without a tool call or a stop condition is reached."""
         with self._session_lock():
-            resumed = self.start()
-            if not resumed:
-                tf = self.h / "task.md"
-                task = tf.read_text(encoding="utf-8") if tf.exists() else "No task given."
-                self.items = [self.provider.user([{"type": "input_text", "text": task}])]
-                self.save_transcript()
-                self.log(f"start: model={self.cfg['model']} effort={self.cfg['reasoning_effort']} "
-                         f"api={self.cfg['api_base']}")
-            else:
-                self.log(f"resumed at turn {self.meta['turn']} ({len(self.items)} items)")
-            status, summary = self.run_turn(interactive=False)
-            self.finish(status, summary)
-            return 1 if status in ("error", "stopped_usage_limit") else 0
+            return self._run_task_locked(self.start())
+
+    def _run_task_locked(self, resumed: bool) -> int:
+        if not resumed:
+            tf = self.h / "task.md"
+            task = tf.read_text(encoding="utf-8") if tf.exists() else "No task given."
+            self.items = [self.provider.user([{"type": "input_text", "text": task}])]
+            self.save_transcript()
+            self.log(f"start: model={self.cfg['model']} effort={self.cfg['reasoning_effort']} "
+                     f"api={self.cfg['api_base']}")
+        else:
+            self.log(f"resumed at turn {self.meta['turn']} ({len(self.items)} items)")
+        status, summary = self.run_turn(interactive=False)
+        self.finish(status, summary)
+        return 1 if status in ("error", "stopped_usage_limit") else 0
 
     def add_user_context(self, text: str) -> None:
         """Interactive, between turns: something the person shares without asking for a turn (e.g. `!command`)."""
@@ -1644,23 +1653,27 @@ class Agent:
         """Interactive: add the person's message (and any images) and run one turn. Returns (status, summary or reply
         text)."""
         with self._session_lock():
-            if clear_cancel:
-                self.reset_cancel()
-            self._check_cancel()
-            self.sync()
-            self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
-            self.flush_notes()
-            self.items.append(self.provider.user([{"type": "input_text", "text": text}, *(images or [])]))
-            self.journal("user", text=text, images=len(images or []))
-            self.meta["status"] = "running"
-            self.save_transcript()
-            status, summary = self.run_turn(interactive=True)
-            self.meta["status"] = "idle" if status in ("replied", "done") else status
-            self.meta["finish_summary"] = None if status in ("replied", "done") else summary
-            if status == "error":
-                self.journal("turn_end", status=status, summary=summary)
-            self.save_meta()
-            return status, summary
+            return self._submit_locked(text, images, clear_cancel)
+
+    def _submit_locked(self, text: str, images: list[dict[str, Any]] | None = None,
+                       clear_cancel: bool = True) -> tuple[str, str]:
+        if clear_cancel:
+            self.reset_cancel()
+        self._check_cancel()
+        self.sync()
+        self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
+        self.flush_notes()
+        self.items.append(self.provider.user([{"type": "input_text", "text": text}, *(images or [])]))
+        self.journal("user", text=text, images=len(images or []))
+        self.meta["status"] = "running"
+        self.save_transcript()
+        status, summary = self.run_turn(interactive=True)
+        self.meta["status"] = "idle" if status in ("replied", "done") else status
+        self.meta["finish_summary"] = None if status in ("replied", "done") else summary
+        if status == "error":
+            self.journal("turn_end", status=status, summary=summary)
+        self.save_meta()
+        return status, summary
 
     def interrupted(self) -> None:
         """The person stopped the turn. Close tool calls left without a result so the transcript stays valid."""
@@ -1743,7 +1756,8 @@ class Agent:
                     if exc.status in (400, 422):
                         self.append_note(f"[harness] the API rejected an attached image (HTTP {exc.status}), "
                                          "so every image attached so far was removed from your transcript. "
-                                         "Inspect such files with bash before viewing them. Error: " + exc.body[:1000])
+                                         f"Inspect such files with {_shell.TOOL_NAME} before viewing them. Error: "
+                                         + exc.body[:1000])
                     self.journal("image_strip", error=exc.body[:1000])
                     self.save_transcript()
                     self.save_meta()
@@ -1819,12 +1833,12 @@ class Agent:
                     result = call.get("invalid") or invalid_arguments(name, args)
                 m["tool_calls"] += 1
                 self.journal("tool_call", tool=name, args=json.dumps(args, ensure_ascii=False))   # whole: replay and traces need it
-                # output: where a bash command's output is being written, for a display to show it as it comes
+                # output: where command output is being written, for a display to show it as it comes
                 self.observe("tool_start", name=name, args=args,
-                             output=str(self.out_path(k)) if name == "bash" and result is None else None)
+                             output=str(self.out_path(k)) if name == _shell.TOOL_NAME and result is None else None)
                 if result is None:
                     try:
-                        if name == "bash":
+                        if name == _shell.TOOL_NAME:
                             result = self.tool_bash(args, k)
                         else:
                             result = f"unknown tool {name}"
@@ -1849,23 +1863,29 @@ class Agent:
 
 def main() -> int:
     agent = Agent()
-    try:
-        return agent.run()
-    except SystemExit:
-        raise
-    except BaseException:  # noqa: BLE001
-        tb = traceback.format_exc()
-        agent.log("crash:\n" + tb)
-        agent.meta["status"] = "error"
-        agent.meta["crashes"] += 1
-        agent.meta["finish_summary"] = "harness process crashed; see .state/last_error.txt"
+    with contextlib.ExitStack() as stack:
         try:
-            agent.save_transcript(good=False)
-            agent.save_meta()
-        except Exception:  # noqa: BLE001
-            pass
-        (agent.state_dir / "last_error.txt").write_text(tb, encoding="utf-8")
-        return 1
+            stack.enter_context(agent._session_lock())
+        except SessionBusy as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        try:
+            return agent._run_task_locked(agent.start())
+        except SystemExit:
+            raise
+        except BaseException:  # noqa: BLE001
+            tb = traceback.format_exc()
+            agent.log("crash:\n" + tb)
+            agent.meta["status"] = "error"
+            agent.meta["crashes"] += 1
+            agent.meta["finish_summary"] = "harness process crashed; see .state/last_error.txt"
+            try:
+                agent.save_transcript(good=False)
+                agent.save_meta()
+            except Exception:  # noqa: BLE001
+                pass
+            (agent.state_dir / "last_error.txt").write_text(tb, encoding="utf-8")
+            return 1
 
 
 if __name__ == "__main__":

@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import base64
 import json
+import os
+import subprocess
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -16,6 +19,7 @@ import pytest
 import freehand
 from fakes import (FakeResponses, call, developer_texts, expected_prompt, load_runtime, make_session, meta, run_runner,
                    say, send_sse, transcript)
+from freehand.runtime.agent import Agent, write_json
 
 
 def serve(handler_cls):
@@ -36,6 +40,42 @@ def reply(handler, status, payload):
 # ---- basics --------------------------------------------------------------------------------------------------------- #
 def test_versions_match(tmp_path):
     assert load_runtime(tmp_path / "s").VERSION == freehand.__version__
+
+
+def test_standalone_runner_leaves_busy_session_untouched(tmp_path):
+    h = make_session(tmp_path, "http://127.0.0.1:1", max_turns=-1)
+    agent = Agent(h)
+    agent.start()
+    agent.save_transcript()
+    agent.save_meta()
+    with agent._session_lock():
+        before = {p: p.read_bytes() for p in (h / "transcript.json", h / ".state" / "meta.json")}
+        child = subprocess.run([sys.executable, str(h / "src" / "agent.py")],
+                               env={**os.environ, "FREEHAND_SESSION": str(h)},
+                               capture_output=True, timeout=15)
+        assert {p: p.read_bytes() for p in before} == before
+    assert child.returncode == 1
+    assert not (h / ".state" / "last_error.txt").exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows file handles can block replacement")
+def test_snapshot_replacement_waits_for_reader_to_close(tmp_path, monkeypatch):
+    path = tmp_path / "snapshot.json"
+    write_json(path, {"version": 1})
+    replace = os.replace
+    with path.open("rb") as reader:
+        def release_reader_after_conflict(source, target):
+            try:
+                replace(source, target)
+            except PermissionError:
+                assert json.load(reader) == {"version": 1}
+                reader.close()
+                raise
+
+        monkeypatch.setattr(os, "replace", release_reader_after_conflict)
+        write_json(path, {"version": 2})
+        assert reader.closed
+    assert json.loads(path.read_bytes()) == {"version": 2}
 
 
 def test_truncate_middle_keeps_head_and_tail(tmp_path):

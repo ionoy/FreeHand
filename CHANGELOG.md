@@ -7,6 +7,7 @@ All notable changes to Freehand are recorded here. The format follows
 ## [Unreleased]
 
 ### Added
+- Native Windows support for `freehand doctor` and `freehand -p` with PowerShell 7.
 - HTML files render in an isolated local preview with relative assets and a source toggle. File menus offer explicit
   browser/editor actions by type, plus download, copy path, and Finder reveal on macOS.
 - Experimental GitHub Copilot sign-in and model support through the optional official SDK, with device-code login

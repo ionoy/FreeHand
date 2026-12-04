@@ -16,14 +16,10 @@ import uuid
 from pathlib import Path
 from typing import Any, Iterator
 
-try:
-    import fcntl
-except ImportError:
-    fcntl = None  # type: ignore[assignment]
-
 from freehand import modelmetadata
 from freehand.runtime import auth, providers
 from freehand.runtime.agent import DEFAULT_CONFIG, base_model
+from freehand.runtime.file_lock import file_lock
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
@@ -188,14 +184,8 @@ def _settings_lock() -> Iterator[None]:
     """Serialize config.json / models.json read-modify-write across concurrent CLI and Web processes."""
     home = auth.home()
     home.mkdir(parents=True, exist_ok=True)
-    with open(home / "config.lock", "a+") as f:
-        if fcntl:
-            fcntl.flock(f, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            if fcntl:
-                fcntl.flock(f, fcntl.LOCK_UN)
+    with file_lock(home / "config.lock"):
+        yield
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:
@@ -293,6 +283,8 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
         return None                         # (only OpenAI's own address gets the sign-in: agent.plan_signs)
     if mode in ("auto", "api_key") and providers.api_key(env):
         return None
+    if os.name == "nt":
+        return f"No credentials configured for {name}. Set {env} in your PowerShell environment."
     if name == providers.ANTHROPIC:
         return (f"No Anthropic API key. Save one with `freehand login anthropic`, or set {env}.\n"
                 "(Claude subscriptions cannot be used; Claude models need an API key.)")
@@ -730,7 +722,7 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
             out += ["## Model", "", str(ev["text"]), ""]
         elif kind == "tool_call":
             args = export._args(str(ev.get("args") or ""), known)
-            if ev.get("tool") == "bash":
+            if ev.get("tool") in ("bash", "powershell"):
                 out += [f"{fence}console", f"$ {args.get('command', '')}"]
             elif ev.get("tool") == "apply_patch":
                 out += [f"{fence}diff", str(args.get("patch", "")).strip(), fence, ""]
@@ -738,7 +730,7 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
                 out += [f"**Finished:** {args.get('summary', '')}", ""]
             else:
                 out += [f"`{ev.get('tool')}` {json.dumps(args)}", ""]
-        elif kind == "tool_result" and ev.get("tool") == "bash":
+        elif kind == "tool_result" and ev.get("tool") in ("bash", "powershell"):
             text = ""
             try:
                 text = Path(str(ev.get("output"))).read_text(encoding="utf-8", errors="replace").split("\n", 1)[-1]
@@ -832,8 +824,9 @@ def project_files(cwd: Path) -> list[Path]:
 def environment(cwd: Path) -> str:
     system = platform.system()
     os_name = f"macOS {platform.mac_ver()[0]}" if system == "Darwin" else f"{system} {platform.release()}"
-    shell = Path(os.environ.get("SHELL") or "sh").name
-    lines = [f"cwd: {cwd}", f"os: {os_name} ({platform.machine()})", f"shell: {shell} (commands run in bash -lc)",
+    shell = ("pwsh (PowerShell 7)" if os.name == "nt" else
+             f"{Path(os.environ.get('SHELL') or 'sh').name} (commands run in bash -lc)")
+    lines = [f"cwd: {cwd}", f"os: {os_name} ({platform.machine()})", f"shell: {shell}",
              f"date: {time.strftime('%Y-%m-%d')}"]
     root = git_root(cwd)
     if root:
@@ -915,7 +908,7 @@ def context_block(cwd: Path, max_chars: int = 40000, project: bool = True) -> st
                      f"file when your task matches its description.\n{rows}\n</skills>")
     from freehand import mcp
     names = list(mcp.servers(load_settings()))
-    if names:
+    if names and os.name != "nt":
         parts.append(mcp.note(names, own_command() + " mcp"))
     return "<context>\n" + "\n".join(parts) + "\n</context>\n\n"
 

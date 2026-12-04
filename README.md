@@ -48,7 +48,17 @@ them well: with weaker models, traditional harnesses still do better ([Results](
 ## Install
 
 Supported platforms: **macOS and Linux**. The CLI and web interface also run in Linux under WSL2.
-**Native Windows: coming soon.** Desktop builds target macOS (Apple Silicon and Intel) and Linux (x64);
+On native Windows, `freehand doctor` and `freehand -p` run with **PowerShell 7** (`pwsh` on PATH).
+For this fork, install and run from its checkout:
+
+```powershell
+uv sync
+$env:OPENAI_API_KEY = Read-Host "OpenAI API key" -MaskInput
+uv run freehand doctor
+uv run freehand -p "List the files in this directory"
+```
+
+Use WSL2 for the interactive CLI and web interface. Desktop builds target macOS (Apple Silicon and Intel) and Linux (x64);
 see [desktop/README.md](desktop/README.md) for build details.
 
 On macOS or Linux:

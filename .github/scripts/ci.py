@@ -8,7 +8,8 @@ import subprocess
 import sys
 
 
-CHECKS = ('scope', 'quality', 'core', 'browser', 'runtime-python39', 'install-script', 'desktop-dependencies')
+CHECKS = ('scope', 'quality', 'core', 'windows-headless', 'browser', 'runtime-python39', 'install-script',
+          'desktop-dependencies')
 
 
 def documentation(path):

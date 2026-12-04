@@ -15,7 +15,7 @@ from typing import Any
 
 from freehand import __version__
 from freehand.runtime import agent as runtime
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, providers, shell
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DIST = "freehand-ai"                 # the distribution name; the command and the package are called freehand
@@ -909,17 +909,27 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     else:
         row(None, "git", "not found (/undo snapshots disabled)")
     # 2. Shell
-    shell_bin = shutil.which("bash") or shutil.which("sh")
-    row(bool(shell_bin), "shell", shell_bin or "neither bash nor sh found on PATH")
+    shell_bin = shell.find_shell()
+    missing = "PowerShell 7 (pwsh) not found on PATH" if os.name == "nt" else "neither bash nor sh found on PATH"
+    row(bool(shell_bin), "shell", shell_bin or missing)
     # 3. Credentials & private file permissions
     cfg = session.new_config(Path.cwd(), interactive=True)
     prob = session.credentials_problem(cfg)
-    row(prob is None, "credentials",
-        "configured" if prob is None else "not configured — run `freehand login` or set an API key")
+    missing_credentials = (prob if os.name == "nt" else "not configured — run `freehand login` or set an API key")
+    row(prob is None, "credentials", "configured" if prob is None else missing_credentials)
     home = auth.home()
     for fname in ("auth.json", "web.json"):
         fp = home / fname
-        if fp.exists():
+        if fp.exists() and os.name == "nt":
+            icacls = Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"
+            try:
+                acl = subprocess.run([str(icacls), str(fp)], capture_output=True, timeout=5,
+                                     encoding="oem", errors="replace", check=True)
+            except (OSError, subprocess.SubprocessError) as exc:
+                row(None, fname, f"Could not read the Windows ACL ({exc})")
+            else:
+                row(None, fname, f"Review Windows access rules:\n{acl.stdout.strip()}")
+        elif fp.exists():
             mode = stat.S_IMODE(fp.stat().st_mode)
             safe = (mode & 0o077) == 0
             row(safe, fname, f"mode {oct(mode)}" + ("" if safe else f" (too open; run `chmod 600 {fp}`)"))
@@ -1054,17 +1064,6 @@ def cmd_update(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    raw = sys.argv[1:] if argv is None else list(argv)
-    if sys.platform == "win32" and not any(a in ("-h", "--help", "--version") for a in raw):
-        print(
-            "Freehand does not run natively on Windows yet (it requires POSIX bash).\n"
-            "Run Freehand inside WSL2 instead:\n"
-            "  1. PowerShell: wsl --install\n"
-            "  2. Inside WSL2: "
-            "curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh",
-            file=sys.stderr,
-        )
-        return 2
     parser = argparse.ArgumentParser(prog="freehand", description="An agent harness that leaves the decisions to the model. "
                                      "Run without a command for an interactive session in the current directory.")
     parser.add_argument("--version", action="version", version=f"freehand {__version__}")
@@ -1190,6 +1189,18 @@ def main(argv: list[str] | None = None) -> int:
     rest, first = first_message(sys.argv[1:] if argv is None else list(argv), commands)
     args = parse(parser, rest)
     args.first = first
+    if sys.platform == "win32":
+        if args.command != "doctor" and (args.command or args.task is None):
+            print("Native Windows supports freehand doctor and freehand -p. For other modes, use WSL2 "
+                  "(wsl --install).", file=sys.stderr)
+            return 2
+        if not os.environ.get("PYTHONIOENCODING"):
+            for stream in (sys.stdin, sys.stdout, sys.stderr):
+                if hasattr(stream, "reconfigure") and not stream.isatty():
+                    stream.reconfigure(encoding="utf-8")
+        if args.task is not None and not shell.find_shell():
+            print("PowerShell 7 (pwsh) is required on PATH.", file=sys.stderr)
+            return 2
     if first is not None and args.task is not None:
         parser.error(f"give the task once: after -p, or as {first!r} without -p")
     from freehand import session

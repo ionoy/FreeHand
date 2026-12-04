@@ -14,11 +14,14 @@ stderr (or stdout) to the model as the refusal reason; other hooks are observati
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from freehand import session
+from freehand.runtime import shell
 
 EVENTS = ("on_session_start", "pre_bash", "post_bash", "post_turn")
 DEFAULT_TIMEOUT_S = 15.0
@@ -49,6 +52,24 @@ def configured(event: str) -> list[dict[str, Any]]:
     return out
 
 
+def _run_hook(command: str, body: bytes, cwd: str | None, timeout: float) -> subprocess.CompletedProcess:
+    if os.name != "nt":
+        return subprocess.run(command, shell=True, input=body, capture_output=True, timeout=timeout, cwd=cwd)
+
+    with tempfile.TemporaryFile() as stdin, tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        stdin.write(body)
+        stdin.seek(0)
+        with shell.command_process(command, cwd=cwd, stdin=stdin, stdout=stdout, stderr=stderr) as (proc, stop):
+            try:
+                returncode = proc.wait(timeout)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                stop()
+                raise
+        stdout.seek(0)
+        stderr.seek(0)
+        return subprocess.CompletedProcess(command, returncode, stdout.read(), stderr.read())
+
+
 def run_event(event: str, payload: dict[str, Any], cwd: Path | None = None, *, blocking: bool = False) -> str | None:
     """Run all configured hooks for *event*. When *blocking* is True, the first non-zero exit returns its reason."""
     specs = configured(event)
@@ -57,10 +78,7 @@ def run_event(event: str, payload: dict[str, Any], cwd: Path | None = None, *, b
     body = (json.dumps({"event": event, **payload}, ensure_ascii=False) + "\n").encode("utf-8")
     for spec in specs:
         try:
-            done = subprocess.run(
-                spec["command"], shell=True, input=body, capture_output=True,
-                timeout=spec["timeout_s"], cwd=str(cwd) if cwd and cwd.is_dir() else None,
-            )
+            done = _run_hook(spec["command"], body, str(cwd) if cwd and cwd.is_dir() else None, spec["timeout_s"])
         except subprocess.TimeoutExpired:
             if blocking:
                 return f"hook timed out after {spec['timeout_s']:g}s"

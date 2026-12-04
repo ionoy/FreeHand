@@ -570,7 +570,7 @@ class Renderer:
         """What the model is doing right now, for the activity line: the reasoning step under way by its title,
         else writing, running a command, or thinking. A call tried again counts down to its next attempt and says
         why; a call nothing has come back for yet says it waits for the server (no model thinks without a byte)."""
-        if self.tool and self.tool[0] == "bash":
+        if self.tool and self.tool[0] in ("bash", "powershell"):
             return "Running"
         if self.retrying:
             left = math.ceil(self.retry_until - time.time())
@@ -910,7 +910,7 @@ class Renderer:
     def header_parts(self, name: str, args: dict[str, Any], room: int) -> list[tuple[str, str]]:
         """A tool call as (style, text) pieces that fit in *room* cells: $ and the command (its first line, cut
         where the room ends), or the tool's name and arguments."""
-        if name == "bash":
+        if name in ("bash", "powershell"):
             lines = str(args.get("command", "")).strip().splitlines() or [""]
             notes = []
             if len(lines) > 1:
@@ -943,7 +943,7 @@ class Renderer:
     def tool_start(self, name: str, args: dict[str, Any]) -> None:
         self.close_line()
         self.tool, self.phase, self.phase_t0 = (name, args), "tool", time.time()
-        if self.live and name == "bash":
+        if self.live and name in ("bash", "powershell"):
             g = self.group
             if g is None:
                 self.gap("tool")
@@ -959,14 +959,14 @@ class Renderer:
             return
         self.gap("tool")
         self.c.print(Deferred(lambda: self.header(name, args)))
-        if name == "bash":
+        if name in ("bash", "powershell"):
             self.spinner.start("running")
 
     def tool_end(self, name: str, args: dict[str, Any], result: str) -> None:
         self.spinner.stop()
         self.tool, self.phase, self.phase_t0 = None, "thinking", time.time()
         self.tool_file, self.heard = None, True
-        if name == "bash" and self.live and self.group:
+        if name in ("bash", "powershell") and self.live and self.group:
             g = self.group
             running = [c for c in g.calls if c["result"] is None]
             if running:
@@ -975,7 +975,7 @@ class Renderer:
             self.last_output = (Deferred(lambda: self.header(name, args, Text(status, style="dim" if ok else "err"))),
                                 result)
             g.block.changed()
-        elif name == "bash":
+        elif name in ("bash", "powershell"):
             body, ok, status = bash_parts(result)
             head = Deferred(lambda: self.header(name, args, Text(status, style="dim" if ok else "err")))
             if self.live:
@@ -3063,37 +3063,48 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
     as its next message (*overrides*: the model and effort for this run) and ends when the model replies."""
     agent = Agent(session_dir)
     agent.log_to_stderr = False
-    workdir = Path(agent.cfg.get("workdir") or Path.cwd())
-    hooks.attach(agent, session_dir, workdir)
-    renderer: Any = (JsonEvents(json_out) if json_out is not None else
-                     Renderer(console, workdir=workdir,
-                              theme=session.load_settings().get("theme")))
-    agent.observer = renderer
-    if json_out is not None:
+    renderer: Any = JsonEvents(json_out) if json_out is not None else None
+    if renderer is not None:
         renderer.emit({"type": "session", "schema": JSON_SCHEMA, "id": session_dir.name, "path": str(session_dir),
                        "version": __version__, "resumed": message is not None})
-    try:
-        if message is None:
-            rc = agent.run()
-            status, summary = str(agent.meta["status"]), agent.meta.get("finish_summary")
-        else:
-            agent.start()
-            agent.cfg.update(overrides or {})
-            problem = session.credentials_problem(agent.cfg)
-            if problem:
-                console.print(Text(problem))
-                if json_out is not None:
-                    renderer.emit({"type": "result", "status": "error", "summary": problem,
-                                   "session": str(session_dir)})
-                return 2, ""
-            status, summary = agent.submit(message)       # leaves the session idle, for the next message
-            rc = 1 if status in ("error", "stopped_usage_limit") else 0
-    except KeyboardInterrupt:
-        renderer.settle(finished=False)
-        renderer.close_line()
-        agent.interrupted()
-        agent.finish("interrupted", "interrupted by the user")
-        return 130, ""
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(agent._session_lock())
+        except SessionBusy as exc:
+            if json_out is not None:
+                renderer.emit({"type": "result", "status": "error", "summary": str(exc), "session": str(session_dir)})
+            else:
+                console.print(Text(str(exc)))
+            return 1, ""
+        try:
+            resumed = agent.start()
+            if message is not None:
+                agent.cfg.update(overrides or {})
+            workdir = Path(agent.cfg.get("workdir") or Path.cwd())
+            if renderer is None:
+                renderer = Renderer(console, workdir=workdir, theme=session.load_settings().get("theme"))
+            agent.observer = renderer
+            hooks.attach(agent, session_dir, workdir)
+            if message is None:
+                rc = agent._run_task_locked(resumed)
+                status, summary = str(agent.meta["status"]), agent.meta.get("finish_summary")
+            else:
+                problem = session.credentials_problem(agent.cfg)
+                if problem:
+                    console.print(Text(problem))
+                    if json_out is not None:
+                        renderer.emit({"type": "result", "status": "error", "summary": problem,
+                                       "session": str(session_dir)})
+                    return 2, ""
+                status, summary = agent._submit_locked(message)
+                rc = 1 if status in ("error", "stopped_usage_limit") else 0
+        except KeyboardInterrupt:
+            if renderer is not None:
+                renderer.settle(finished=False)
+                renderer.close_line()
+            agent.interrupted()
+            agent.finish("interrupted", "interrupted by the user")
+            return 130, ""
     renderer.settle()
     renderer.close_line()
     meta = agent.meta
