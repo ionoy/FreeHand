@@ -32,6 +32,7 @@ def test_desktop_service_recovery(script):
 def test_packaging_includes_cli_and_signed_release_configuration():
     data = json.loads((ROOT / "desktop" / "package.json").read_text())
     assert data["build"]["extraResources"][0]["to"] == "freehand"
+    assert data["build"]["win"]["target"] == [{"target": "nsis", "arch": ["x64"]}]
     # released under Microsoft's name: installed copies update in place only while this stays the same
     assert data["build"]["appId"] == "com.microsoft.freehand"
     assert data["build"]["mac"]["notarize"] and data["build"]["mac"]["hardenedRuntime"]
@@ -39,7 +40,7 @@ def test_packaging_includes_cli_and_signed_release_configuration():
     assert data["dependencies"]["electron-updater"]
     assert "bundle:cli" in data["scripts"]["dist"]
     source = (ROOT / "desktop" / "main.js").read_text()
-    assert source.index('"freehand", "freehand"') < source.index('const dirs =')
+    assert source.index('"freehand", executable') < source.index('const dirs =')
     updates = (ROOT / "desktop" / "updates.js").read_text()
     assert "updates.js" in data["build"]["files"]
     assert 'autoUpdater.autoDownload = false' in updates

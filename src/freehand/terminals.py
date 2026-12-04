@@ -17,14 +17,9 @@ from typing import Any
 
 class Terminal:
     def __init__(self, cwd: Path, owner: str) -> None:
-        if os.name != "posix":
-            raise ValueError("Integrated terminals currently require macOS or Linux.")
         import fcntl
         import termios
-        self.id, self.owner, self.cwd, self.name = uuid.uuid4().hex, owner, str(cwd), ""
-        self.lock = threading.Lock()
-        self.output, self.offset = "", 0
-        self.started = time.time()
+        self._init_buffer(cwd, owner)
         self.fd, slave = os.openpty()
         os.set_blocking(self.fd, False)
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
@@ -42,6 +37,22 @@ class Terminal:
             os.close(slave)
         threading.Thread(target=self._read, daemon=True, name="freehand-terminal").start()
 
+    def _init_buffer(self, cwd: Path, owner: str) -> None:
+        self.id, self.owner, self.cwd, self.name = uuid.uuid4().hex, owner, str(cwd), ""
+        self.lock = threading.Lock()
+        self.output, self.offset = "", 0
+        self.started = time.time()
+
+    def _append(self, text: str) -> None:
+        with self.lock:
+            self.output += text
+            cut = max(0, len(self.output) - 1_000_000)
+            self.output = self.output[cut:]
+            self.offset += cut
+
+    def poll(self) -> int | None:
+        return self.process.poll()
+
     def _read(self) -> None:
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         try:
@@ -53,11 +64,7 @@ class Terminal:
                     continue
                 if not data:
                     break
-                with self.lock:
-                    self.output += decoder.decode(data)
-                    cut = max(0, len(self.output) - 1_000_000)
-                    self.output = self.output[cut:]
-                    self.offset += cut
+                self._append(decoder.decode(data))
         except OSError:
             pass
         finally:
@@ -68,7 +75,7 @@ class Terminal:
         with self.lock:
             return {"id": self.id, "cwd": self.cwd, "owner": self.owner, "started": self.started, "name": self.name,
                     "output": self.output[max(0, after - self.offset):], "reset": after < self.offset,
-                    "cursor": self.offset + len(self.output), "exit": self.process.poll()}
+                    "cursor": self.offset + len(self.output), "exit": self.poll()}
 
     def write(self, text: str) -> None:
         if self.process.poll() is not None:
@@ -106,3 +113,10 @@ class Terminal:
             self.process.wait(timeout=2)
         except ProcessLookupError:
             pass
+
+
+def open_terminal(cwd: Path, owner: str) -> Terminal:
+    if os.name == "nt":
+        from freehand.windows_terminal import WindowsTerminal
+        return WindowsTerminal(cwd, owner)
+    return Terminal(cwd, owner)

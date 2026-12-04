@@ -24,11 +24,6 @@ from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
 
-try:
-    import fcntl
-except ImportError:  # Windows: no session lock to look at, and so no turn of another process to follow
-    fcntl = None  # type: ignore[assignment]
-
 OUTPUT_MAX = 20000            # characters of a command's output sent to an interface; the whole is in the session
 TAIL_EVERY_S = 0.2            # how often a running command's output file is read for the interface
 WATCH_EVERY_S = 0.5           # how often the journal is looked at for what another Freehand process does
@@ -55,7 +50,7 @@ def doing(event: dict[str, Any], was: dict[str, Any] | None) -> dict[str, Any] |
         line = description or next((ln.strip() for ln in str(args.get("command") or "").splitlines() if ln.strip()), "")
         if description:
             label = {"label": description}
-        return ({"kind": "command", "text": line[:160], **label} if event.get("name") == "bash"
+        return ({"kind": "command", "text": line[:160], **label} if event.get("name") in ("bash", "powershell")
                 else {"kind": "tool", "text": str(event.get("name") or ""), **label})
     if kind == "retry":
         return {"kind": "retrying", **label}
@@ -132,12 +127,12 @@ def history(d: Path) -> list[dict[str, Any]]:
             out.append({"type": "turn_end", "status": e["status"], "summary": e["summary"], "at": e.get("ts")})
         elif k == "changes":
             out.append({"type": "changes", "files": e["files"], "commit": e.get("commit"), "to": e.get("to")})
-        elif k in ("bash", "apply_patch", "view_image"):
+        elif k in ("bash", "powershell", "apply_patch", "view_image"):
             r = e.get("result") or {}
             args = e["args"] if "_truncated" not in e["args"] else {"command": e["args"]["_truncated"]}
             entry = {"type": "tool", "name": k, "args": args, "done": bool(r), "ok": True, "status": "",
                      "at": r.get("ts")}
-            if k == "bash" and r:
+            if k in ("bash", "powershell") and r:
                 took = f"{float(r.get('duration_s') or 0):.1f}s"
                 ok = r.get("exit_code") == 0 and not r.get("killed")
                 entry.update(output=clip(export.bash_output(e).rstrip("\n")), ok=ok,
@@ -361,24 +356,7 @@ class Controller:
             return 0
 
     def locked_elsewhere(self) -> bool:
-        """Whether another Freehand process runs a turn of this session now: it holds the session's lock. Looked at
-        with a shared lock let go at once, and only when there is reason to (see watch), since the other process
-        could not take the lock in the moment this one holds it."""
-        if fcntl is None or self.busy:
-            return False
-        try:
-            fd = os.open(self.agent.state_dir / "session.lock", os.O_RDONLY)
-        except OSError:
-            return False
-        try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except OSError:
-            return True
-        else:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            return False
-        finally:
-            os.close(fd)
+        return not self.busy and session.locked_elsewhere(self.dir)
 
     def mine(self) -> None:
         """What this process wrote to the journal is not another's work."""
@@ -434,13 +412,13 @@ class Controller:
         elif kind == "tool_start":
             self._turn_tools += 1
             self.emit({"type": "tool_start", "name": data["name"], "args": data["args"]})
-            if data["name"] == "bash":
+            if data["name"] in ("bash", "powershell"):
                 self.follow_output()
         elif kind == "tool_end":
             if self.tail:
                 self.tail.set()
             output, ok, status = str(data["result"]), True, ""
-            if data["name"] == "bash":
+            if data["name"] in ("bash", "powershell"):
                 output, ok, status = ui.bash_parts(output)
             self.emit({"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok, "status": status})
         elif kind == "compaction_start":
@@ -814,7 +792,7 @@ class Controller:
         finally:
             with self.lock:
                 self.shell_proc = self.shell_cancel = None
-        if rc < 0:
+        if cancel.is_set() or rc < 0:
             output += "\n[stopped]"
         if share:
             shared = f"I ran this command myself:\n$ {command}\n{output.rstrip()}\n[exit {rc}]"
@@ -1025,15 +1003,9 @@ class Controller:
         """An image the model shows in a reply (`![...](path)`): read for the page, but only an image (by its bytes),
         and only from the working directory, the session or the temp directories, so a reply cannot put any other
         file of the machine on the page."""
-        import tempfile
         from freehand.runtime.agent import image_mime
-        from freehand.server import ApiError
-        workdir = Path(self.agent.cfg.get("workdir") or self.cwd)
-        path = Path(raw.removeprefix("file://")).expanduser()
-        path = (path if path.is_absolute() else workdir / path).resolve()
-        roots = {workdir.resolve(), self.dir.resolve(), Path(tempfile.gettempdir()).resolve(), Path("/tmp").resolve()}
-        if not any(path == r or r in path.parents for r in roots) or not path.is_file():
-            raise ApiError(404, "No such image here.")
+        from freehand.server import ApiError, linked_file
+        path = linked_file(self, raw)
         if path.stat().st_size > self.IMAGE_FILE_MAX:
             raise ApiError(413, "The image is too large to show.")
         data = path.read_bytes()

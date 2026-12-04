@@ -27,13 +27,38 @@ These actions use the shared local server API, so they also work in `freehand we
 
 ## Supported platforms
 
-Desktop builds target **macOS (Apple Silicon and Intel)** and **Linux x64**. The release workflow builds on native
-macOS runners and Ubuntu 24.04; Linux packaging produces AppImage, deb and x86_64 RPM files.
+Desktop builds target **macOS (Apple Silicon and Intel)**, **Linux x64**, and a **native Windows x64 preview**.
+The macOS/Linux release workflow builds on native macOS runners and Ubuntu 24.04; Linux packaging produces AppImage,
+deb and x86_64 RPM files.
 RPM packages are intended for Fedora users; the build matrix does not test every Linux distribution.
-Linux ARM64 desktop builds are not covered by the release matrix. **Native Windows: coming soon.**
+Linux ARM64 desktop builds are not covered by the release matrix.
 The CLI and web interface support macOS and Linux, including Linux under WSL2; WSL2 desktop GUI builds are not a
 release target. The published 0.1.1 macOS previews are ad-hoc signed, not Developer ID signed/notarized;
 install them manually. See the update and release requirements below.
+
+## Windows x64 preview
+
+On Windows 11 x64, install **PowerShell 7** (`pwsh` on PATH) and **Git for Windows** for commands, Git and undo.
+No WSL is required. With Node 22.12+ and `uv` installed, build from this branch in PowerShell:
+
+```powershell
+uv sync --locked
+cd desktop
+npm ci
+npm start                         # run the checkout, no installer needed
+npm run dist -- --publish never   # build the bundled CLI and per-user NSIS installer
+node scripts/smoke.js ./dist/win-unpacked/Freehand.exe
+```
+
+Run `desktop/dist/Freehand-<version>-windows-x64.exe` to install, or launch `desktop/dist/win-unpacked/Freehand.exe`
+without installing. The built app includes Python and the CLI; Node and `uv` are only needed to build from source.
+The integrated terminal runs PowerShell via the Windows pseudoconsole. `uv run freehand web` from the checkout also
+serves the interface in a browser. Keep the default data directory in your private user profile; if you override
+`FREEHAND_HOME`, use a directory whose Windows ACL allows only your account and administrators.
+
+The manual **Windows desktop preview** workflow builds and smoke-tests the installer payload and retains the installer
+as a workflow artifact. These branch builds are unsigned, are not published to GitHub Releases, and do not install
+updates automatically. Finish running work, close the app and allow the background service to exit before replacing it.
 
 ## Install the RPM on Fedora
 

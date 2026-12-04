@@ -299,7 +299,8 @@ const when = (ts) => {
     : s < 7 * 86400 ? `${Math.round(s / 86400)}d`
       : new Date(ts * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 };
-const baseName = (path) => path.split("/").filter(Boolean).pop() || "/";
+const baseName = (path) => (/^[a-z]:|^\\\\/i.test(path) ? path.replaceAll("\\", "/") : path)
+  .split("/").filter(Boolean).pop() || "/";
 const effortName = (effort) => ({ xhigh: "Extra high" })[effort] || cap(effort);
 
 function applyTheme(theme = "dark") {
@@ -775,10 +776,11 @@ function addTool(name, args) {
     run.open = true;
   }
   const summary = el("summary");
-  const description = name === "bash" ? toolDescription(args) : "";
+  const shell = name === "bash" || name === "powershell";
+  const description = shell ? toolDescription(args) : "";
   const cmd = el("span", description ? "cmd description" : "cmd");
   if (description) cmd.textContent = description;
-  else if (name === "bash") cmd.append(icon("prompt"), String(args.command ?? ""));
+  else if (shell) cmd.append(icon("prompt"), String(args.command ?? ""));
   else cmd.textContent = `${name} ${JSON.stringify(args)}`;
   const status = el("span", "status", "running");
   summary.append(cmd, status);
@@ -789,7 +791,7 @@ function addTool(name, args) {
     // Keep the executed source separate from its human-facing title, never replace or abbreviate it.
     const source = el("pre", "raw-command", String(args.command ?? ""));
     source.tabIndex = 0;
-    source.setAttribute("aria-label", "Bash command");
+    source.setAttribute("aria-label", name === "powershell" ? "PowerShell command" : "Bash command");
     box.append(source);
   }
   const output = el("pre", "tool-output");

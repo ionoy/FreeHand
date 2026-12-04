@@ -1,0 +1,37 @@
+name: Windows desktop preview
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - run: uv sync --locked --extra dev --python 3.12
+      - name: Test Windows desktop and local service
+        run: >-
+          uv run pytest -q tests/test_daemon.py tests/test_desktop_workbench.py tests/test_no_project.py
+          tests/test_server.py::test_a_session_is_created_run_and_read_back_through_the_api
+          tests/test_workbench.py::test_terminal_interaction_interrupt_and_owner_isolation
+          tests/test_workbench.py::test_active_terminal_keeps_its_session_and_workspace
+      - run: npm ci
+        working-directory: desktop
+      - run: npm run dist -- --publish never
+        working-directory: desktop
+      - name: Launch the packaged app with an isolated home
+        run: node scripts/smoke.js ./dist/win-unpacked/Freehand.exe
+        working-directory: desktop
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Freehand-windows-x64-preview
+          path: desktop/dist/Freehand-*-windows-x64.exe
+          if-no-files-found: error

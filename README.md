@@ -59,8 +59,8 @@ uv run freehand
 uv run freehand -p "List the files in this directory"
 ```
 
-Use WSL2 for the web interface. Desktop builds target macOS (Apple Silicon and Intel) and Linux (x64);
-see [desktop/README.md](desktop/README.md) for build details.
+The web interface (`uv run freehand web`) and a native Windows x64 desktop preview also run without WSL.
+See [Windows desktop build instructions](desktop/README.md#windows-x64-preview) for the per-user installer.
 
 On macOS or Linux:
 

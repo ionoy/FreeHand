@@ -17,6 +17,7 @@ from fake_providers import FakeChat
 from fakes import FakeResponses, call, say
 from repl_driver import wait_until
 from freehand import server, session
+from freehand.runtime.shell import TOOL_NAME
 
 
 class Client:
@@ -95,7 +96,8 @@ def test_a_session_started_in_the_web_interface_is_told_how_to_show_images(tmp_p
 
 
 def test_a_session_is_created_run_and_read_back_through_the_api(tmp_path, client):
-    srv = FakeResponses([[call("bash", 1, command="echo hi > made.txt && cat made.txt")], [say("Made **made.txt**.")],
+    make_file = call(TOOL_NAME, 1, command="echo hi > made.txt && cat made.txt")
+    srv = FakeResponses([[make_file], [say("Made **made.txt**.")],
                          [say("Second answer.")]])
     try:
         session.save_setting("api_base", srv.url)
@@ -200,6 +202,12 @@ def test_a_new_folder_is_asked_about_and_no_credentials_is_said_before_a_turn(tm
     status, data = client.request(f"/api/sessions/{made['id']}")
     assert data["history"] == [] and data["state"]["busy"] is False
     assert client.request("/api/sessions/nope")[0] == 404 and client.request("/api/sessions/..")[0] == 404
+
+
+def test_session_lookup_requires_a_single_identifier(client):
+    with pytest.raises(server.ApiError) as error:
+        client.hub.controller(str(client.hub.create(None).dir))
+    assert error.value.status == 404
 
 
 def test_only_the_page_that_holds_the_token_is_answered(client):

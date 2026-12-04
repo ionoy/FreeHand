@@ -473,7 +473,7 @@
         items = data.items;
         if (mode === "changed") {
           const changes = await api(`/api/sessions/${sid}/changes`);
-          const paths = new Set(changes.files.map((f) => data.root + "/" + f.path));
+          const paths = new Set(changes.files.map((f) => data.root.replace(/\/$/, "") + "/" + f.path));
           items = items.filter((f) => f.directory || paths.has(f.path));
         }
         // the folder as the steps from the top one, each a way back up

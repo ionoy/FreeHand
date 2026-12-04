@@ -7,6 +7,7 @@ All notable changes to Freehand are recorded here. The format follows
 ## [Unreleased]
 
 ### Added
+- Native Windows x64 desktop preview with a bundled CLI, per-user installer and integrated PowerShell terminal.
 - Native Windows support for the interactive CLI, `freehand doctor`, and `freehand -p` with PowerShell 7.
 - HTML files render in an isolated local preview with relative assets and a source toggle. File menus offer explicit
   browser/editor actions by type, plus download, copy path, and Finder reveal on macOS.

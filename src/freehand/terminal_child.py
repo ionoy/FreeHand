@@ -6,6 +6,14 @@ import sys
 
 
 def main() -> None:
+    if os.name == "nt":
+        import signal
+        import subprocess
+        # CreateProcess can copy the daemon's redirected standard handles even into a new pseudoconsole.
+        with open("CONIN$", "rb", buffering=0) as source, open("CONOUT$", "wb", buffering=0) as sink:
+            child = subprocess.Popen([sys.argv[-1], "-NoLogo", "-NoProfile"], stdin=source, stdout=sink, stderr=sink)
+            signal.signal(signal.SIGINT, lambda *_: None)  # let the shell handle Ctrl+C, not this waiter
+            raise SystemExit(child.wait())
     import fcntl
     import termios
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)

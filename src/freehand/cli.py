@@ -1190,8 +1190,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parse(parser, rest)
     args.first = first
     if sys.platform == "win32":
-        if args.command and args.command != "doctor":
-            print("Native Windows supports the interactive CLI, -p and doctor. For other commands, use WSL2 "
+        if args.command and args.command not in ("doctor", "web"):
+            print("Native Windows supports the interactive CLI, -p, doctor and web. For other commands, use WSL2 "
                   "(wsl --install).", file=sys.stderr)
             return 2
         if not os.environ.get("PYTHONIOENCODING"):

@@ -19,7 +19,7 @@ from typing import Any, Iterator
 from freehand import modelmetadata
 from freehand.runtime import auth, providers
 from freehand.runtime.agent import DEFAULT_CONFIG, base_model
-from freehand.runtime.file_lock import file_lock
+from freehand.runtime.file_lock import FileLockBusy, file_lock
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
@@ -602,20 +602,23 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     return new
 
 
+def locked_elsewhere(d: Path) -> bool:
+    lock = d / ".state" / "session.lock"
+    if not lock.exists():
+        return False
+    try:
+        with file_lock(lock, blocking=False):
+            return False
+    except FileLockBusy:
+        return True
+
+
 def trash(d: Path) -> Path:
     """Take a session out of every list by moving it to trash/ under Freehand's home (as the web's delete does):
     not deleted, so a mistake can be undone by moving it back. Refused while a turn runs in it elsewhere."""
-    import fcntl
     import shutil
-    lock = d / ".state" / "session.lock"
-    if lock.exists():
-        with open(lock, "a+") as f:
-            try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise RuntimeError("the model is working in that session in another Freehand; stop it there "
-                                   "first") from None
-            fcntl.flock(f, fcntl.LOCK_UN)
+    if locked_elsewhere(d):
+        raise RuntimeError("the model is working in that session in another Freehand; stop it there first")
     target = auth.home() / "trash" / d.name
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists():

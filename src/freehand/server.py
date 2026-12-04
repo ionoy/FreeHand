@@ -122,7 +122,9 @@ def linked_file(c: Controller, raw: str) -> Path:
     if raw.startswith(("//", "\\")) or any(ord(ch) < 32 for ch in raw):
         raise ApiError(400, "That is not a local file path.")
     workdir = Path(c.agent.cfg.get("workdir") or c.cwd).expanduser().resolve()
-    roots = {workdir, c.dir.resolve(), Path(tempfile.gettempdir()).resolve(), Path("/tmp").resolve()}
+    roots = {workdir, c.dir.resolve(), Path(tempfile.gettempdir()).resolve()}
+    if os.name == "posix":
+        roots.add(Path("/tmp").resolve())
     try:
         path = Path(raw).expanduser()
         path = (path if path.is_absolute() else workdir / path).resolve()
@@ -276,7 +278,7 @@ class Hub:
         with self.lock:
             if sid not in self.controllers:
                 d = session.sessions_dir() / sid
-                if "/" in sid or sid in (".", "..") or not (d / "session.json").is_file():
+                if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", sid) or not (d / "session.json").is_file():
                     raise ApiError(404, "No such session.")
                 self.controllers[sid] = Controller(d, Path(session.info(d).get("cwd") or self.cwd))
             return self.controllers[sid]
@@ -625,7 +627,7 @@ class Hub:
         if c.locked_elsewhere():
             raise ApiError(409, "This session is working in another process. Stop it before deleting it.")
         owned = [t for t in list(self.workbench.terminals.values()) if t.owner == sid]
-        if any(t.process.poll() is None for t in owned):
+        if any(t.poll() is None for t in owned):
             raise ApiError(409, "Close this conversation's integrated terminals before deleting it.")
         for terminal in owned:
             self.workbench.terminals.pop(terminal.id, None)
@@ -653,7 +655,7 @@ class Hub:
             names = []
             for root, dirs, found in os.walk(cwd):
                 dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("node_modules", "__pycache__")]
-                names += [os.path.relpath(os.path.join(root, f), cwd) for f in found]
+                names += [(Path(root) / f).relative_to(cwd).as_posix() for f in found]
                 if len(names) > FILES_MAX:
                     break
         q = q.lower()

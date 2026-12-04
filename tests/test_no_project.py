@@ -10,6 +10,7 @@ import pytest
 from fakes import FakeResponses, call, say
 from freehand import server, session
 from freehand.control import Controller
+from freehand.runtime.shell import TOOL_NAME
 from repl_driver import wait_until
 from test_server import Client
 
@@ -71,7 +72,8 @@ def test_no_project_api_does_not_inherit_the_launch_folder_or_ask_for_trust(clie
     assert status == 200
     c = client.hub.controller(made["id"])
     assert c.cwd != client.hub.cwd and c.state()["project"] is None
-    c.shell("printf scratch > local.txt", share=False)
+    cmd = "Set-Content local.txt scratch -NoNewline" if TOOL_NAME == "powershell" else "printf scratch > local.txt"
+    c.shell(cmd, share=False)
     assert (c.cwd / "local.txt").read_text() == "scratch"
     assert not (client.hub.cwd / "local.txt").exists()
     query = quote(str(c.cwd), safe="")
@@ -128,7 +130,8 @@ def test_no_project_group_pagination_pins_archives_and_search(client, monkeypatc
 
 
 def test_model_runs_in_workspace_and_reopen_and_branches_keep_it(client):
-    srv = FakeResponses([[call("bash", 1, command="pwd; printf made > result.txt")], [say("Saved result.txt.")]])
+    cmd = "Set-Content result.txt made -NoNewline" if TOOL_NAME == "powershell" else "pwd; printf made > result.txt"
+    srv = FakeResponses([[call(TOOL_NAME, 1, command=cmd)], [say("Saved result.txt.")]])
     try:
         session.save_setting("api_base", srv.url)
         sid = client.request("/api/sessions", {"project": None})[1]["id"]

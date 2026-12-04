@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import time
@@ -58,7 +59,8 @@ def test_state_survives_server_ports_and_merges_separate_drafts(client, tmp_path
         assert other.request("/api/workbench/state", token=False)[0] == 403
         assert other.request("/api/workbench/state", {"changes": {}}, headers={"Origin": "https://bad.test"})[0] == 403
         assert post(other, "state", changes={"not-a-preference": "x"})[0] == 400
-        assert (auth.home() / "workbench.sqlite3").stat().st_mode & 0o777 == 0o600
+        if os.name == "posix":
+            assert (auth.home() / "workbench.sqlite3").stat().st_mode & 0o777 == 0o600
     finally:
         other.close()
     assert post(client, "state", changes={"freehand.drafts": {"a": None}})[0] == 200
@@ -193,15 +195,20 @@ def test_terminal_interaction_interrupt_and_owner_isolation(client):
     assert status == 200, terminal
     tid = terminal["id"]
     assert post(client, "terminal", other, action="input", id=tid, text="echo wrong\n")[0] == 404
-    assert post(client, "terminal", sid, action="input", id=tid, text="printf 'term-%s\\n' ready\n")[0] == 200
+    ready = "'term-' + 'ready'\r" if os.name == "nt" else "printf 'term-%s\\n' ready\n"
+    assert post(client, "terminal", sid, action="input", id=tid, text=ready)[0] == 200
     def output():
         return get(client, "terminals", sid, id=tid)[1]["items"][0]["output"]
     wait_until(lambda: "term-ready" in output(), what="interactive terminal output")
     assert post(client, "terminal", sid, action="resize", id=tid, rows=40, cols=110)[0] == 200
-    post(client, "terminal", sid, action="input", id=tid, text="sleep 30\n")
+    post(client, "terminal", sid, action="input", id=tid, text="Start-Sleep 30\r" if os.name == "nt" else "sleep 30\n")
     time.sleep(0.2)
     assert post(client, "terminal", sid, action="input", id=tid, text="\x03")[0] == 200
-    post(client, "terminal", sid, action="input", id=tid, text="printf 'after-%s\\n' interrupt\n")
+    if os.name == "nt":
+        # PowerShell flushes buffered keystrokes while interrupting a running pipeline.
+        wait_until(lambda: "PS " in output().partition("Start-Sleep")[2], what="PowerShell prompt after Ctrl+C")
+    after = "'after-' + 'interrupt'\r" if os.name == "nt" else "printf 'after-%s\\n' interrupt\n"
+    post(client, "terminal", sid, action="input", id=tid, text=after)
     wait_until(lambda: "after-interrupt" in output(), what="terminal interrupt")
     assert post(client, "terminal", sid, action="close", id=tid)[0] == 200
     assert not get(client, "terminals", sid)[1]["items"]

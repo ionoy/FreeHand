@@ -75,7 +75,7 @@ function harness(first) {
         return JSON.stringify({ session: "#session/s1" });
       } };
       if (name === "node:os") return { homedir: () => "/home" };
-      if (name === "node:path") return path;
+      if (name === "node:path") return path.posix;
       if (name === "./package.json") return { freehandDevelopment: true };
       if (name === "./notice") return { createNotices: () => ({}) };
       if (name === "./recovery") return {

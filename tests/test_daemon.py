@@ -37,7 +37,8 @@ def test_a_background_server_is_started_reused_and_replaced_by_a_newer_build(
     state = daemon.read_state()
     try:
         assert first["reused"] is False and state["build"] == "build-a"
-        assert oct(daemon.state_path().stat().st_mode)[-3:] == "600"           # it holds the token
+        if os.name == "posix":  # Windows inherits the Freehand home ACL, not POSIX mode bits
+            assert daemon.state_path().stat().st_mode & 0o777 == 0o600
         assert daemon.ensure(tmp_path) == {**first, "reused": True}             # the app opened again: same server
         assert daemon.ping(state)["busy"] is False
         monkeypatch.setenv("FREEHAND_WEB_BUILD", "build-b")                     # an update, while it is idle

@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 from freehand import __version__, session, workbench_state
 from freehand.runtime import auth
-from freehand.terminals import Terminal
+from freehand.terminals import Terminal, open_terminal
 
 
 class WorkbenchError(ValueError):
@@ -241,20 +241,6 @@ def validate_advanced(values: dict) -> None:
             require(isinstance(value, str) and len(value) <= 1000, f"Invalid {key}.")
 
 
-def locked(path: Path) -> bool:
-    try:
-        import fcntl
-        with (path / ".state" / "session.lock").open("r") as stream:
-            try:
-                fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                fcntl.flock(stream, fcntl.LOCK_UN)
-            except BlockingIOError:
-                return True
-    except (ImportError, OSError):
-        pass
-    return False
-
-
 class Workbench:
     def __init__(self, hub: Any) -> None:
         self.hub = hub
@@ -286,7 +272,7 @@ class Workbench:
 
     def idle_folder(self, cwd: Path, terminals: bool = False) -> None:
         if terminals:
-            require(not any(Path(t.cwd) == cwd.resolve() and t.process.poll() is None
+            require(not any(Path(t.cwd) == cwd.resolve() and t.poll() is None
                             for t in list(self.terminals.values())),
                     "Close terminals in this working folder before moving or removing it.", 409)
         for c in list(self.hub.controllers.values()):
@@ -294,7 +280,7 @@ class Workbench:
                 c.idle()
         for record in all_records():
             if Path(record.get("cwd") or "/").resolve() == cwd.resolve():
-                require(not locked(record["path"]), "A session is working in this folder.", 409)
+                require(not session.locked_elsewhere(record["path"]), "A session is working in this folder.", 409)
 
     def get(self, action: str, data: dict) -> dict:
         if action == "connections":
@@ -329,7 +315,7 @@ class Workbench:
             for s in self.hub.listed_sessions():
                 row = self.hub.row(s)
                 meta = s.get("meta") or {}
-                row["busy"] = row["busy"] or locked(s["path"])
+                row["busy"] = row["busy"] or session.locked_elsewhere(s["path"])
                 ended = read_json(s["path"] / ".state" / "workbench.json")
                 outcome = ended.get("outcome")
                 state = outcome or meta.get("status", "")
@@ -388,11 +374,11 @@ class Workbench:
                     continue
                 try:
                     stat = path.stat()
-                    rows.append({"name": path.name, "path": str(path), "directory": path.is_dir(),
+                    rows.append({"name": path.name, "path": path.as_posix(), "directory": path.is_dir(),
                                  "bytes": stat.st_size, "modified": stat.st_mtime, "symlink": path.is_symlink()})
                 except OSError:
                     pass
-            return {"root": str(base), "folder": str(folder), "items": rows, "cut": len(rows) == 2000}
+            return {"root": base.as_posix(), "folder": folder.as_posix(), "items": rows, "cut": len(rows) == 2000}
         if action == "git":
             return git_status(cwd)
         if action == "git-commit":
@@ -552,7 +538,7 @@ class Workbench:
                 command, name = data.get("command"), data.get("name")
                 require(command is None or (isinstance(command, str) and len(command) <= 4000),
                         "A script is one command line of up to 4000 characters.")
-                term = Terminal(cwd, c.dir.name)
+                term = open_terminal(cwd, c.dir.name)
                 term.name = str(name)[:60] if isinstance(name, str) else ""
                 self.terminals[term.id] = term
                 if command:
@@ -572,7 +558,10 @@ class Workbench:
                 raise WorkbenchError("Unknown terminal operation.")
             return {"ok": True}
         if action == "open-folder":
-            run(cwd, ["/usr/bin/open", str(cwd)] if sys.platform == "darwin" else ["xdg-open", str(cwd)])
+            if os.name == "nt":
+                os.startfile(cwd)
+            else:
+                run(cwd, ["/usr/bin/open", str(cwd)] if sys.platform == "darwin" else ["xdg-open", str(cwd)])
             return {"ok": True}
         if action == "editor":
             editor = data.get("editor") or "code"
@@ -588,7 +577,8 @@ class Workbench:
             self.idle_folder(cwd)
             source = inside(cwd, data.get("path") or ".")
             raw = data.get("destination")
-            require(isinstance(raw, str) and raw.startswith(("/", "~")), "Choose an absolute destination path.")
+            require(isinstance(raw, str) and Path(raw).expanduser().is_absolute(),
+                    "Choose an absolute destination path.")
             target = Path(raw).expanduser().resolve()
             require(not target.exists(),
               "The destination already exists. Choose a new name; nothing was overwritten.", 409)
@@ -722,7 +712,7 @@ class Workbench:
         raise WorkbenchError("Not found.", 404)
 
     def terminals_running(self) -> bool:
-        return any(t.process.poll() is None for t in list(self.terminals.values()))
+        return any(t.poll() is None for t in list(self.terminals.values()))
 
     def close(self) -> None:
         for term in list(self.terminals.values()):
