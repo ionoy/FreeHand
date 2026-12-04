@@ -814,7 +814,7 @@ class Controller:
         finally:
             with self.lock:
                 self.shell_proc = self.shell_cancel = None
-        if box and box[0].returncode is not None and box[0].returncode < 0:
+        if rc < 0:
             output += "\n[stopped]"
         if share:
             shared = f"I ran this command myself:\n$ {command}\n{output.rstrip()}\n[exit {rc}]"

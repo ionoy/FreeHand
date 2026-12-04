@@ -1190,15 +1190,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parse(parser, rest)
     args.first = first
     if sys.platform == "win32":
-        if args.command != "doctor" and (args.command or args.task is None):
-            print("Native Windows supports freehand doctor and freehand -p. For other modes, use WSL2 "
+        if args.command and args.command != "doctor":
+            print("Native Windows supports the interactive CLI, -p and doctor. For other commands, use WSL2 "
                   "(wsl --install).", file=sys.stderr)
             return 2
         if not os.environ.get("PYTHONIOENCODING"):
             for stream in (sys.stdin, sys.stdout, sys.stderr):
                 if hasattr(stream, "reconfigure") and not stream.isatty():
                     stream.reconfigure(encoding="utf-8")
-        if args.task is not None and not shell.find_shell():
+        if not args.command and not shell.find_shell():
             print("PowerShell 7 (pwsh) is required on PATH.", file=sys.stderr)
             return 2
     if first is not None and args.task is not None:
