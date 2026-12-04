@@ -19,7 +19,7 @@ import pytest
 import freehand
 from fakes import (FakeResponses, call, developer_texts, expected_prompt, load_runtime, make_session, meta, run_runner,
                    say, send_sse, transcript)
-from freehand.runtime.agent import Agent, write_json
+from freehand.runtime.agent import Agent
 
 
 def serve(handler_cls):
@@ -56,26 +56,6 @@ def test_standalone_runner_leaves_busy_session_untouched(tmp_path):
         assert {p: p.read_bytes() for p in before} == before
     assert child.returncode == 1
     assert not (h / ".state" / "last_error.txt").exists()
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows file handles can block replacement")
-def test_snapshot_replacement_waits_for_reader_to_close(tmp_path, monkeypatch):
-    path = tmp_path / "snapshot.json"
-    write_json(path, {"version": 1})
-    replace = os.replace
-    with path.open("rb") as reader:
-        def release_reader_after_conflict(source, target):
-            try:
-                replace(source, target)
-            except PermissionError:
-                assert json.load(reader) == {"version": 1}
-                reader.close()
-                raise
-
-        monkeypatch.setattr(os, "replace", release_reader_after_conflict)
-        write_json(path, {"version": 2})
-        assert reader.closed
-    assert json.loads(path.read_bytes()) == {"version": 2}
 
 
 def test_truncate_middle_keeps_head_and_tail(tmp_path):

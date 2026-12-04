@@ -27,7 +27,7 @@ Desktop packaging does not repeat the entire source test suite after the shared 
 runner still installs and audits its own dependencies, exercises the build libraries, builds the self-contained CLI,
 and runs that **built executable** with `--version` in an isolated home before creating the installers.
 These checks use fake model providers; they do not need model API credentials. Real-provider compatibility checks
-are a separate, optional nightly workflow and are not release gates.
+are a separate, manually triggered workflow and are not release gates.
 
 ## Desktop build dependencies
 

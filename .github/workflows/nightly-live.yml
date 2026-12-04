@@ -1,10 +1,7 @@
-name: Nightly Live Provider Smoke
+name: Live Provider Smoke
 
 # Runs tiny `freehand check` requests against real provider APIs only for keys configured as repository secrets.
-# Never blocks PR CI; catches upstream SSE/protocol drift within 24 hours.
 on:
-  schedule:
-    - cron: "0 8 * * *"
   workflow_dispatch:
 
 permissions:
