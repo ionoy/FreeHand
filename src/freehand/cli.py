@@ -475,13 +475,13 @@ def ask_trust(cwd: Path) -> bool | None:
 
 
 def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = False, *, cont: bool = False,
-              resume: str | None = None) -> int:
+              resume: str | None = None, raw: bool = False) -> int:
     """Headless: one task, activity on stderr, the model's final reply on stdout. With *cont* or *resume* the
     task is the next message of an earlier session; `-` reads the task from standard input."""
     from rich.console import Console
 
     from freehand import session, ui
-    if task.strip() == "-":
+    if (task if raw else task.strip()) == "-":
         task = sys.stdin.read()
     if not task.strip():
         print("No task: give it after -p, or use `-p -` and write it to standard input.", file=sys.stderr)
@@ -508,11 +508,12 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
         rc, summary = ui.run_headless(d, console=console, json_out=json_out, message=task.strip(),
                                       overrides={k: v for k, v in overrides.items() if k not in bound})
     else:
-        trusted = session.trust(cwd) is True
-        if not trusted and (session.project_files(cwd) or session.skills(cwd) != session.skills(cwd, project=False)):
+        trusted = not raw and session.trust(cwd) is True
+        if not raw and not trusted and (session.project_files(cwd)
+                                       or session.skills(cwd) != session.skills(cwd, project=False)):
             # Nobody is asked here, so without this line the project's instructions would just quietly be missing.
             print(UNTRUSTED_HEADLESS, file=sys.stderr)
-        d = session.create(cwd, interactive=False, overrides=overrides)
+        d = session.create(cwd, interactive=False, overrides=overrides, raw=raw)
         agent = runtime.Agent(d)
         agent.load_config()
         problem = session.credentials_problem(agent.cfg)
@@ -524,8 +525,11 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
             if as_json:                              # a script reading the events still gets its result line
                 print(json.dumps({"type": "result", "status": "error", "summary": problem}), flush=True)
             return 2
-        (d / "task.md").write_text(session.context_block(cwd, project=trusted)
-                                   + task.strip() + "\n", encoding="utf-8")
+        if raw:
+            (d / "task.md").write_bytes(task.encode("utf-8"))
+        else:
+            (d / "task.md").write_text(session.context_block(cwd, project=trusted) + task.strip() + "\n",
+                                       encoding="utf-8")
         rc, summary = ui.run_headless(d, console=console, json_out=json_out)
     if summary:
         # the answer is what stdout is for: `x=$(freehand -p ...)` must not take an error for one
@@ -546,6 +550,8 @@ def first_message(argv: list[str], commands: set[str]) -> tuple[list[str], str |
             return argv, None
         if arg.startswith("-"):
             i += 2 if arg in VALUE_OPTIONS else 1
+            if arg in ("-r", "--r", "--raw") and i < len(argv) and (argv[i] == "-" or not argv[i].startswith("-")):
+                i += 1                                  # its optional task (alternatively given with -p)
             if arg == "--resume" and i < len(argv) and not argv[i].startswith("-") and argv[i] not in commands:
                 i += 1                                  # its optional session ID
             continue
@@ -1069,6 +1075,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", action="version", version=f"freehand {__version__}")
     parser.add_argument("-p", "--print", dest="task", metavar="TASK", help="run TASK without the interactive UI; "
                         "activity goes to stderr, the final summary to stdout. `-p -` reads TASK from standard input")
+    parser.add_argument("-r", "--r", "--raw", dest="raw", nargs="?", const=True, metavar="TASK",
+                        help="raw print mode: send only TASK (or the task from -p), without Freehand instructions, "
+                             "workspace context or tools; use - for stdin")
     parser.add_argument("--json", action="store_true", help="with -p: print one JSON event per line on stdout "
                         "(text, tool_start, tool_end, context_edit, ..., then result)")
     parser.add_argument("-c", "--continue", dest="cont", action="store_true",
@@ -1188,6 +1197,15 @@ def main(argv: list[str] | None = None) -> int:
     commands = set(sub.choices)
     rest, first = first_message(sys.argv[1:] if argv is None else list(argv), commands)
     args = parse(parser, rest)
+    if args.raw is not None:
+        if args.command or args.cont or args.resume is not None or args.fork:
+            parser.error("--raw starts a fresh non-interactive task; it cannot resume a session or run a subcommand")
+        if args.raw is not True:
+            if args.task is not None:
+                parser.error("give the task once, after --raw or -p")
+            args.task = args.raw
+        if args.task is None:
+            parser.error("--raw needs a task; use --raw - to read from stdin")
     args.first = first
     if sys.platform == "win32":
         if args.command and args.command not in ("doctor", "web"):
@@ -1221,7 +1239,8 @@ def main(argv: list[str] | None = None) -> int:
               "--model <model id> --api-key-env OPENROUTER_API_KEY).", file=sys.stderr)
         return 2
     if args.task is not None:
-        return run_print(args.task, cwd, overrides, args.json, cont=args.cont, resume=args.resume)
+        return run_print(args.task, cwd, overrides, args.json, cont=args.cont, resume=args.resume,
+                         raw=args.raw is not None)
     return run_interactive(cwd, args, overrides)
 
 if __name__ == "__main__":

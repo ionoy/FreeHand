@@ -89,6 +89,7 @@ cd your/project
 freehand                  # interactive session in this directory
 freehand -c               # continue the last session here
 freehand -p "fix the failing test"   # headless: activity on stderr, the final summary on stdout
+freehand -r "What is 7 * 9?"         # raw: send just this text, without Freehand context or tools
 freehand web              # the same sessions in a browser window
 ```
 

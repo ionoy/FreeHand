@@ -313,6 +313,10 @@ class Responses:
             "store": False, "include": ["reasoning.encrypted_content"],
             "stream": bool(cfg.get("stream", True)) or plan,       # a ChatGPT sign-in requires streaming
         }
+        if cfg.get("raw_print"):
+            del body["tools"], body["parallel_tool_calls"]
+            if not plan:  # the ChatGPT route expects the instructions field, even when empty
+                del body["instructions"]
         if cfg.get("service_tier") is not None:
             body["service_tier"] = cfg["service_tier"]
         if cfg.get("reasoning_summary"):
@@ -902,7 +906,9 @@ class Chat:
         send_reasoning, fill_empty = _chat_sends_reasoning(cfg.get("send_reasoning", "auto"), host, slug, agent.items)
         mistral = host.endswith("mistral.ai") or slug.startswith(_MISTRAL_MODELS)
         id_map: dict[str, str] = {}
-        messages: list[dict[str, Any]] = [{"role": "system", "content": agent.prompt}]
+        messages: list[dict[str, Any]] = []
+        if not cfg.get("raw_print"):
+            messages.append({"role": "system", "content": agent.prompt})
         for it in self.normalize_images(agent.items):
             role = it.get("role")
             if role == "assistant":
@@ -936,6 +942,10 @@ class Chat:
             body[key] = int(cfg["max_output_tokens"])
         body.update(_chat_effort(cfg.get("reasoning_effort"), host, slug))
         body.update(cfg.get("request_extra") or {})            # explicit user fields always win
+        if cfg.get("raw_print"):
+            body["messages"] = messages
+            for key in ("tools", "tool_choice", "parallel_tool_calls", "functions", "function_call"):
+                body.pop(key, None)
         return body
 
     def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
@@ -1381,7 +1391,9 @@ class Anthropic:
             params["thinking"] = thinking
             effort = str(cfg.get("reasoning_effort") or "medium")
             params["output_config"] = {"effort": effort}
-        if not cfg.get("parallel_tool_calls", True):
+        if cfg.get("raw_print"):
+            del params["system"], params["tools"]
+        elif not cfg.get("parallel_tool_calls", True):
             params["tool_choice"] = {"type": "auto", "disable_parallel_tool_use": True}
         return params
 

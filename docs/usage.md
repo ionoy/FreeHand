@@ -274,6 +274,11 @@ after ten minutes with nothing running and no window open.
 
 ## Headless runs
 
+`freehand -r TASK` (also `--r` or `--raw`) starts a fresh non-interactive session and sends only the task text.
+It omits Freehand's system prompt, environment, user and project instructions, skills, MCP listings, and tools.
+Use `freehand -r -` to read the task from stdin, or add `-r` to an existing `freehand -p TASK` command.
+Raw mode supports `--json` and model selection, but not `--continue`, `--resume`, or `--fork`.
+
 `freehand -p TASK` works on one task and prints the model's summary on stdout; what it does on the way goes to
 stderr. The exit status is 0 when the run ended normally, 1 on an error or a reached usage limit, 2 when it could
 not start (no credentials, no task) and 130 when interrupted.

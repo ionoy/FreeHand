@@ -774,7 +774,7 @@ class Agent:
 
     @property
     def tools(self) -> list[dict[str, Any]]:
-        return tool_specs(self.user)
+        return [] if self.cfg.get("raw_print") else tool_specs(self.user)
 
     @property
     def trace(self) -> _trace.Trace:
@@ -969,7 +969,8 @@ class Agent:
     def append_note(self, text: str) -> None:
         """A harness note to the model: a developer message, on Claude a mid-conversation system message where the
         model takes one (else user text), on Chat Completions user text."""
-        self.provider.add_note(self, text)
+        if not self.cfg.get("raw_print"):
+            self.provider.add_note(self, text)
 
     def flush_notes(self) -> None:
         if self.notes:
@@ -1630,7 +1631,10 @@ class Agent:
     def _run_task_locked(self, resumed: bool) -> int:
         if not resumed:
             tf = self.h / "task.md"
-            task = tf.read_text(encoding="utf-8") if tf.exists() else "No task given."
+            if self.cfg.get("raw_print"):
+                task = tf.read_bytes().decode("utf-8")  # keep line endings from the raw input
+            else:
+                task = tf.read_text(encoding="utf-8") if tf.exists() else "No task given."
             self.items = [self.provider.user([{"type": "input_text", "text": task}])]
             self.save_transcript()
             self.log(f"start: model={self.cfg['model']} effort={self.cfg['reasoning_effort']} "
@@ -1796,6 +1800,8 @@ class Agent:
                 self.save_meta()
                 return "stopped_refusal", refused
             new_items, calls, reply = self.provider.digest(resp, bool(self.cfg.get("keep_reasoning_items", True)))
+            if calls and self.cfg.get("raw_print"):
+                return "error", "The provider returned a tool call in raw mode; no tool was run."
             if not calls and not reply.strip() and resp.get("status") != "incomplete":
                 # A completed API request can still contain no answer. Retry without adding empty assistant turns
                 # or extra harness notes to the context; the trace and usage keep every attempt.
