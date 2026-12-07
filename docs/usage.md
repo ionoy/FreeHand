@@ -272,6 +272,14 @@ an application menu, and a mark in the Dock when a turn ends in the background. 
 app quits, so turns that are running carry on, and the app shows them when it opens again; the server ends by itself
 after ten minutes with nothing running and no window open.
 
+## Embeddings
+
+`freehand embed "text to index"` prints one JSON array of numbers to stdout. Use `freehand embed -`
+to read stdin as one text, including newlines. Errors go to stderr with a nonzero exit code.
+The command sends only the input text to the OpenAI embeddings API, without starting a session.
+It uses `OPENAI_API_KEY` or the key saved by `freehand login openai`, not a ChatGPT subscription.
+The default model is `text-embedding-3-small`; override it with `freehand embed --model MODEL TEXT`.
+
 ## Headless runs
 
 `freehand -r TASK` (also `--r` or `--raw`) starts a fresh non-interactive session and sends only the task text.

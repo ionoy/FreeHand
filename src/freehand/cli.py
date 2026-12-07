@@ -279,6 +279,49 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0 if signed_in or found or copilot_ready else 1
 
 
+def cmd_embed(args: argparse.Namespace) -> int:
+    import http.client
+    import math
+
+    if args.api_base or args.provider:
+        print("embed uses the OpenAI embeddings endpoint; omit --provider and --api-base", file=sys.stderr)
+        return 2
+    text = sys.stdin.read() if args.text == "-" else args.text
+    if not text.strip():
+        print("embed needs non-empty text", file=sys.stderr)
+        return 2
+    name = args.api_key_env or "OPENAI_API_KEY"
+    key = providers.api_key(name)
+    if not key:
+        print(f"embed requires an OpenAI API key; set {name}", file=sys.stderr)
+        return 2
+    body = json.dumps({"input": text, "model": args.session_model or "text-embedding-3-small",
+                       "encoding_format": "float"})
+    conn = http.client.HTTPSConnection("api.openai.com", timeout=60)
+    try:
+        conn.request("POST", "/v1/embeddings", body, {"Content-Type": "application/json",
+                                                      "Authorization": f"Bearer {key}"})
+        response = conn.getresponse()
+        if response.status != 200:
+            print(f"OpenAI embeddings request failed (HTTP {response.status})", file=sys.stderr)
+            return 1
+        vector = json.load(response)["data"][0]["embedding"]
+        if not isinstance(vector, list) or not vector or not all(
+            type(x) in (float, int) and math.isfinite(x) for x in vector
+        ):
+            raise ValueError("invalid vector")
+    except (OSError, http.client.HTTPException):
+        print("Could not reach the OpenAI embeddings endpoint or read its response", file=sys.stderr)
+        return 1
+    except (ValueError, KeyError, IndexError, TypeError, OverflowError):
+        print("Invalid OpenAI embeddings request or response", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+    print(json.dumps(vector))
+    return 0
+
+
 def cmd_models(args: argparse.Namespace) -> int:
     """The models of the provider new sessions use (or --provider), with whatever credential a session would."""
     from freehand import connections, session
@@ -1112,6 +1155,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--key-env", metavar="NAME", help="remove the key saved under this variable's name")
     p.set_defaults(func=cmd_logout)
     sub.add_parser("status", help="show the sign-in and which API keys are there").set_defaults(func=cmd_status)
+    p = sub.add_parser("embed", help="create an OpenAI text embedding and print the vector as JSON")
+    p.add_argument("text", metavar="TEXT", help="text to embed, or - to read standard input")
+    p.add_argument("--model", dest="session_model", default=argparse.SUPPRESS,
+                   help="embedding model (default: text-embedding-3-small)")
+    p.set_defaults(func=cmd_embed)
     p = sub.add_parser("models", help="list the models you can use, or sync pricing/context windows")
     p.add_argument("--provider", choices=list(providers.PROVIDERS),
                    help="default: the provider of new sessions")
@@ -1208,8 +1256,8 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--raw needs a task; use --raw - to read from stdin")
     args.first = first
     if sys.platform == "win32":
-        if args.command and args.command not in ("doctor", "web"):
-            print("Native Windows supports the interactive CLI, -p, doctor and web. For other commands, use WSL2 "
+        if args.command and args.command not in ("doctor", "embed", "web"):
+            print("Native Windows supports the interactive CLI, -p, doctor, embed and web. For other commands, use WSL2 "
                   "(wsl --install).", file=sys.stderr)
             return 2
         if not os.environ.get("PYTHONIOENCODING"):
@@ -1219,6 +1267,8 @@ def main(argv: list[str] | None = None) -> int:
         if not args.command and not shell.find_shell():
             print("PowerShell 7 (pwsh) is required on PATH.", file=sys.stderr)
             return 2
+    if args.command == "embed":  # No session settings or workspace context enter an embeddings request.
+        return int(args.func(args))
     if first is not None and args.task is not None:
         parser.error(f"give the task once: after -p, or as {first!r} without -p")
     from freehand import session
