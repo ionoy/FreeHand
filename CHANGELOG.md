@@ -7,6 +7,7 @@ All notable changes to Freehand are recorded here. The format follows
 ## [Unreleased]
 
 ### Added
+- The default agent prompt asks sessions to keep and compact project memory for future sessions.
 - `freehand embed` creates an OpenAI embedding from an argument or stdin and prints a JSON vector.
 - Raw print mode (`-r`, `--r`, or `--raw`) sends just the task, without Freehand instructions, context, or tools.
 - Native Windows x64 desktop preview with a bundled CLI, per-user installer and integrated PowerShell terminal.

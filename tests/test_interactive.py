@@ -180,6 +180,7 @@ def test_interactive_session_layout_and_user_settings(tmp_path):
                                                + session.INTERACTIVE_NOTE)
     headless = session.create(tmp_path, interactive=False)
     assert (headless / "prompt.md").read_text() == session.PROMPT.read_text()
+    assert "~/.freehand/memory/[projectname]/memory.md" in (headless / "prompt.md").read_text()
     assert "max_turns" not in json.loads((headless / "config.json").read_text())
 
 
