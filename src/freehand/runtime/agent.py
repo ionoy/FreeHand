@@ -712,6 +712,19 @@ def plan_signs(cfg: dict[str, Any]) -> bool:
     return _auth.Store().has_login()
 
 
+def connection_credentials(cfg: dict[str, Any], provider: Any, force_refresh: bool = False) -> tuple[str | None, str]:
+    if provider.name == _providers.COPILOT:
+        return None, "copilot"
+    mode = str(cfg.get("auth") or "auto")
+    if plan_signs(cfg):
+        return _auth.Store().access_token(force_refresh), "chatgpt"
+    if mode in ("auto", "api_key"):
+        key = _providers.api_key(cfg.get("api_key_env") or provider.api_key_env)
+        if key:
+            return key, "api_key"
+    return None, "none"
+
+
 class Agent:
     # Session metadata can retain an older version after an upgrade.
     user_agent = f"freehand/{VERSION}"
@@ -1108,16 +1121,7 @@ class Agent:
     # ---- model ------------------------------------------------------------------------------------------------------ #
     def credentials(self, force_refresh: bool = False) -> tuple[str | None, str]:
         """The secret for the next call and which credential it is: "chatgpt", "api_key" or "none"."""
-        if self.provider.name == _providers.COPILOT:
-            return None, "copilot"
-        mode = str(self.cfg.get("auth") or "auto")
-        if plan_signs(self.cfg):
-            return _auth.Store().access_token(force_refresh), "chatgpt"
-        if mode in ("auto", "api_key"):
-            key = _providers.api_key(self.cfg.get("api_key_env") or self.provider.api_key_env)
-            if key:
-                return key, "api_key"
-        return None, "none"
+        return connection_credentials(self.cfg, self.provider, force_refresh)
 
     def _retry_limit(self, key: str) -> int:
         value = self.cfg.get(key)

@@ -90,6 +90,7 @@ freehand                  # interactive session in this directory
 freehand -c               # continue the last session here
 freehand -p "fix the failing test"   # headless: activity on stderr, the final summary on stdout
 freehand -r "What is 7 * 9?"         # raw: send just this text, without Freehand context or tools
+freehand proxy -                    # read a full JSON request from stdin; write the raw API response
 freehand embed "text to index"       # headless: print a JSON embedding vector (OpenAI API key)
 freehand web              # the same sessions in a browser window
 ```

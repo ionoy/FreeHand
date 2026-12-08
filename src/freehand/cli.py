@@ -75,7 +75,7 @@ def reasoning_round_trip(token: str, model: str, api_base: str) -> tuple[bool, s
 
 
 def plan_line() -> str:
-    return f"Using ChatGPT plan · Manage usage: {auth.USAGE_URL}"
+    return f"Using ChatGPT plan Â· Manage usage: {auth.USAGE_URL}"
 
 
 def read_secret(prompt: str) -> str:
@@ -279,6 +279,74 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0 if signed_in or found or copilot_ready else 1
 
 
+def cmd_proxy(args: argparse.Namespace) -> int:
+    import http.client
+    import urllib.error
+    import urllib.request
+
+    from freehand import session
+
+    if args.session_model or args.session_effort or args.json or args.task is not None or args.cont or args.fork or (
+        args.resume is not None
+    ):
+        print("proxy takes model options in the JSON body, not session or print flags", file=sys.stderr)
+        return 2
+
+    def invalid_constant(value: str) -> None:
+        raise ValueError(f"not a JSON number: {value}")
+
+    body = sys.stdin.buffer.read() if args.request == "-" else args.request.encode("utf-8")
+    try:
+        payload = json.loads(body, parse_constant=invalid_constant)
+        if not isinstance(payload, dict):
+            raise ValueError
+    except (ValueError, RecursionError):
+        print("proxy expects a JSON request object", file=sys.stderr)
+        return 2
+    overrides = {k: v for k, v in (("provider", args.provider), ("api_base", args.api_base),
+                                    ("api_key_env", args.api_key_env)) if v}
+    if isinstance(payload.get("model"), str):
+        overrides["model"] = payload["model"]  # Select the gateway route without editing the body.
+    cfg = session.new_config(Path.cwd(), interactive=False, overrides=overrides)
+    prov = providers.get(cfg["provider"])
+    paths = {providers.RESPONSES: "/responses", providers.CHAT: "/chat/completions",
+             providers.ANTHROPIC: "/v1/messages"}
+    if prov.name not in paths or not cfg.get("api_base"):
+        print("proxy requires an HTTP model API with a configured base URL", file=sys.stderr)
+        return 2
+    base = cfg["api_base"].rstrip("/")
+    if not base.lower().startswith(("https://", "http://")):
+        print("proxy requires an HTTP or HTTPS API base", file=sys.stderr)
+        return 2
+    if cfg.get("auth") == "chatgpt" and base != providers.Responses.api_base:
+        print("ChatGPT sign-in requires the official OpenAI endpoint", file=sys.stderr)
+        return 2
+    try:
+        req = urllib.request.Request(base + paths[prov.name], data=body, headers={"Content-Type": "application/json"})
+        token, _ = runtime.connection_credentials(cfg, prov)
+        if prov.name == providers.ANTHROPIC:
+            req.add_header("anthropic-version", "2023-06-01")
+            if token:
+                req.add_unredirected_header("x-api-key", token)
+        elif token:
+            req.add_unredirected_header("Authorization", f"Bearer {token}")
+        try:
+            response = urllib.request.urlopen(req, timeout=300)
+        except urllib.error.HTTPError as exc:
+            response = exc  # API errors have response bodies too.
+        with response:
+            while chunk := response.read1(65536):
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
+            if not 200 <= response.status < 300:
+                print(f"proxy: HTTP {response.status}", file=sys.stderr)
+                return 1
+    except (OSError, ValueError, http.client.HTTPException, auth.AuthError):
+        print("proxy could not authenticate, send the request or read the response", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_embed(args: argparse.Namespace) -> int:
     import http.client
     import math
@@ -399,7 +467,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     def report(passed: bool, text: str) -> None:
         nonlocal ok
         ok = ok and passed
-        print(f"  {'✓' if passed else '✗'} {text}")
+        print(f"  {'âœ“' if passed else 'âœ—'} {text}")
 
     preset = sess.SERVICES.get(getattr(args, "service", None) or "") or {}
     model_arg = getattr(args, "model", None) or getattr(args, "session_model", None)
@@ -454,7 +522,7 @@ def cmd_check(args: argparse.Namespace) -> int:
             slugs = [str(m.get("slug")) for m in listed if m.get("slug")]
             report(bool(slugs), f"{len(slugs)} models listed (sample: {', '.join(slugs[:6]) or 'none'})")
         except Exception as exc:  # noqa: BLE001
-            print(f"  · model list skipped ({exc})")
+            print(f"  Â· model list skipped ({exc})")
         model = str(cfg.get("model") or (slugs[0] if slugs else ""))
         if not model:
             print("Pass --model MODEL (none configured and model list returned none).", file=sys.stderr)
@@ -480,7 +548,7 @@ def cmd_check(args: argparse.Namespace) -> int:
 
     done = meta["status"] == "done"
     report(done, f"agent run: status {meta['status']} after {meta['model_calls']} model calls"
-           + ("" if done else f" — {str(meta.get('finish_summary'))[:600]}"))
+           + ("" if done else f" â€” {str(meta.get('finish_summary'))[:600]}"))
     report(events["response.completed"] >= 1 and events["response.output_item.done"] >= 1,
            f"streaming: {events['response.completed']} completed responses, {sum(events.values())} events")
     outputs = _tool_outputs(items, prov_name)
@@ -743,7 +811,7 @@ def cmd_trace(args: argparse.Namespace) -> int:
         edits.setdefault(ev["turn"], []).append(ev)
     size = sum(f.stat().st_size for f in calltrace.trace_dir(d).iterdir()) / 1e6
     failed = sum(1 for rs in r.responses.values() for x in rs if not x.get("ok"))
-    print(f"{d.name} · {len(r.requests)} requests ({failed} failed) · {sum(map(len, edits.values()))} context edits · "
+    print(f"{d.name} Â· {len(r.requests)} requests ({failed} failed) Â· {sum(map(len, edits.values()))} context edits Â· "
           f"trace {size:.1f} MB")
     print(f"{'#':>4}  {'turn':>4}  {'items':>5}  {'new':>4}  outcome")
     for n, rec in r.requests.items():
@@ -753,7 +821,7 @@ def cmd_trace(args: argparse.Namespace) -> int:
         outs = r.responses.get(n) or [{}]
         o = outs[-1]
         u = o.get("usage") or {}
-        what = (f"ok · {u.get('input_tokens', 0):,} in, {u.get('output_tokens', 0):,} out" if o.get("ok")
+        what = (f"ok Â· {u.get('input_tokens', 0):,} in, {u.get('output_tokens', 0):,} out" if o.get("ok")
                 else f"failed: {o.get('status') or o.get('error_type') or 'no answer'}" if o else "no outcome (cut short)")
         print(f"{n:>4}  {rec['turn']:>4}  {rec['items']:>5}  {len(rec['add']):>4}  {what}")
     print("freehand trace ID --request N prints a request exactly as sent; --verify checks them all.")
@@ -946,7 +1014,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         nonlocal ok
         if passed is False:
             ok = False
-        mark = "✓" if passed is True else "!" if passed is None else "✗"
+        mark = "âœ“" if passed is True else "!" if passed is None else "âœ—"
         print(f"  {mark} {label:<16} {detail}")
 
     print(f"Freehand {__version__} doctor ({sys.platform}, Python {sys.version.split()[0]})")
@@ -964,7 +1032,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     # 3. Credentials & private file permissions
     cfg = session.new_config(Path.cwd(), interactive=True)
     prob = session.credentials_problem(cfg)
-    missing_credentials = (prob if os.name == "nt" else "not configured — run `freehand login` or set an API key")
+    missing_credentials = (prob if os.name == "nt" else "not configured â€” run `freehand login` or set an API key")
     row(prob is None, "credentials", "configured" if prob is None else missing_credentials)
     home = auth.home()
     for fname in ("auth.json", "web.json"):
@@ -994,7 +1062,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     total = sum(sizes.values())
     parts = ", ".join(f"{k} {_fmt_bytes(v)}" for k, v in sizes.items() if v)
     detail = f"{_fmt_bytes(total)} ({parts})" if parts else "0 B (empty)"
-    row(None if total > 1_000_000_000 else True, "disk", detail + (" — run `freehand gc`" if total > 1e9 else ""))
+    row(None if total > 1_000_000_000 else True, "disk", detail + (" â€” run `freehand gc`" if total > 1e9 else ""))
     return 0 if ok else 1
 
 
@@ -1155,6 +1223,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--key-env", metavar="NAME", help="remove the key saved under this variable's name")
     p.set_defaults(func=cmd_logout)
     sub.add_parser("status", help="show the sign-in and which API keys are there").set_defaults(func=cmd_status)
+    p = sub.add_parser("proxy", help="send a full JSON request and print the raw API response",
+                       description="POST a JSON object unchanged to the configured model API (except Copilot). "
+                                   "Writes the response body, including streams and HTTP error bodies, to stdout. "
+                                   "No agent session or tools are run.")
+    p.add_argument("request", metavar="JSON", nargs="?", default="-", help="request object; omit or use - for stdin")
+    p.set_defaults(func=cmd_proxy)
     p = sub.add_parser("embed", help="create an OpenAI text embedding and print the vector as JSON")
     p.add_argument("text", metavar="TEXT", help="text to embed, or - to read standard input")
     p.add_argument("--model", dest="session_model", default=argparse.SUPPRESS,
@@ -1256,9 +1330,9 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--raw needs a task; use --raw - to read from stdin")
     args.first = first
     if sys.platform == "win32":
-        if args.command and args.command not in ("doctor", "embed", "web"):
-            print("Native Windows supports the interactive CLI, -p, doctor, embed and web. For other commands, use WSL2 "
-                  "(wsl --install).", file=sys.stderr)
+        if args.command and args.command not in ("doctor", "embed", "proxy", "web"):
+            print("Native Windows supports the interactive CLI, -p, doctor, embed, proxy and web. "
+                  "For other commands, use WSL2 (wsl --install).", file=sys.stderr)
             return 2
         if not os.environ.get("PYTHONIOENCODING"):
             for stream in (sys.stdin, sys.stdout, sys.stderr):
