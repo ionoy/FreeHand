@@ -89,7 +89,8 @@ const view = {
   label: "", workDescription: "", filter: "",
   editing: null, popupItems: [], popupAt: 0, popupPick: null, drawer: null,
   userMessages: new Set(), sending: false, diag: [], sent: [], files: [], commands: [], projectsShown: 0,
-  busyIds: null, changes: null, retry: null, retryTimer: null, callNodes: new Set(),
+  busyIds: null, changes: null, retry: null, retryTimer: null, callNodes: new Set(), assetTicket: "",
+  assetTimer: null,
 };
 // What only this browser needs to remember (which projects are folded): gone in a private window, and that is fine.
 const recall = (key, fallback) => {
@@ -101,30 +102,120 @@ view.sectionsFolded = new Set(recall("sectionsFolded", []));   // Pinned, Conver
 view.unfolded = new Set();                            // projects showing every session, not only the latest few
 view.next = recall("next", null);                     // the model and effort picked before there is a session
 
-async function api(path, body) {
-  const options = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" },
-                                              body: JSON.stringify(body) };
-  let response;
-  try {
-    response = await fetch(path, options);
-  } catch {                                           // the browser's "Failed to fetch" says nothing to act on
-    throw Object.assign(new Error(GONE), { code: "gone" });
-  }
+// One fetch's answer, as api() and the group fetches both read one: a 401/403 is the page outliving its server
+// (STALE), anything else not-ok raises the server's message. The group fetches share this so they cannot show
+// "The request failed." where api() would say the page is stale. Not named "answer": tests assign that global.
+const readResponse = async (response) => {
   const data = await response.json().catch(() => ({ error: `The server answered ${response.status}.` }));
   if (response.status === 401 || response.status === 403) throw Object.assign(new Error(STALE), { code: "stale" });
   if (!response.ok) {
     throw Object.assign(new Error(data.error || "The request failed."), data, { httpStatus: response.status });
   }
   return data;
+};
+
+async function api(path, body) {
+  const headers = { ...window.freehandAuthHeaders() };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  const options = body === undefined ? { headers } : { method: "POST", headers, body: JSON.stringify(body) };
+  let response;
+  try {
+    response = await fetch(path, options);
+  } catch {                                           // the browser's "Failed to fetch" says nothing to act on
+    throw Object.assign(new Error(GONE), { code: "gone" });
+  }
+  return readResponse(response);
 }
 const GONE = "Freehand's server cannot be reached. Is `freehand web` still running? What you typed is kept.";
 const STALE = "This page is from a server that has since restarted. Open the address `freehand web` printed "
   + "(running it again prints it); what you typed is kept.";
 const at = (path) => `/api/sessions/${view.session}/${path}`;
+const withTicket = (path, ticket) => `${path}${path.includes("?") ? "&" : "?"}ticket=${encodeURIComponent(ticket)}`;
+const authURL = (path) => {
+  if (!view.assetTicket) throw new Error("This conversation has no asset ticket; reopen it.");
+  return withTicket(path, view.assetTicket);
+};
+const scheduleAssetTicket = (id, expiresIn) => {
+  clearTimeout(view.assetTimer);
+  view.assetTimer = null;
+  if (!(Number(expiresIn) > 0)) return;
+  view.assetTimer = setTimeout(() => { if (view.session === id) void refreshAssetTicket(id); },
+                               Math.max(250, Number(expiresIn) * 500));
+};
+// The ticket the page holds is given more time, not replaced: the URLs already built with it (an image not loaded
+// yet, the event stream when it reconnects) carry it, and a new one would leave them refused once the old ran out.
+const refreshAssetTicket = async (id) => {
+  const held = view.assetTicket, load = sessionLoad;
+  const current = () => view.session === id && load === sessionLoad;
+  try {
+    const scope = encodeURIComponent(`/api/sessions/${id}/`);
+    const data = await api(`/api/ticket?scope=${scope}&held=${encodeURIComponent(held)}`);
+    if (!current()) return;
+    view.assetTicket = data.ticket;
+    scheduleAssetTicket(id, data.expires_in);
+    // It had run out all the same (the computer slept past it): what the page built with it is refused now, so
+    // the session is loaded again, as it is after a lost connection.
+    if (data.ticket !== held) guard(openSession)(id);
+  } catch {
+    if (current()) view.assetTimer = setTimeout(() => { void refreshAssetTicket(id); }, 30000);
+  }
+};
+const exportSession = async (id, format = "") => {
+  try {
+    const blob = await fetchBlob(`/api/sessions/${id}/export${format ? `?format=${format}` : ""}`);
+    saveBlob(blob, `freehand-${id}.${format || "html"}`);
+  } catch (err) {
+    notice(err.message);
+  }
+};
+const downloadFile = async (sid, path, name) => {
+  try {
+    saveBlob(await fetchBlob(`/api/sessions/${sid}/download?path=${encodeURIComponent(path)}`), name);
+  } catch (err) {
+    notice(err.message);
+  }
+};
+const fetchBlob = async (path) => {
+  let response;
+  try {
+    response = await fetch(path, { headers: window.freehandAuthHeaders() });
+  } catch {
+    throw Object.assign(new Error(GONE), { code: "gone" });
+  }
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw Object.assign(new Error(data.error || `The server answered ${response.status}.`), data,
+                          { httpStatus: response.status });
+  }
+  return response.blob();
+};
+const saveBlob = (blob, name) => {
+  const url = URL.createObjectURL(blob);
+  const a = el("a");
+  a.href = url;
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+};
 const locationBody = () => view.cwd === null ? { project: null } : { cwd: view.cwd };
 const withCwd = (path) => view.cwd === undefined ? path
   : `${path}${path.includes("?") ? "&" : "?"}${view.cwd === null ? "no_project=1"
     : `cwd=${encodeURIComponent(view.cwd)}`}`;
+// The other saved connections' model lists are fetched with fetch rather than api(): the panel's group requests
+// must not be mistaken for the default list's (an upstream picker test holds every /api/models request it sees).
+// Errors surface as the server's message, shown inline in the connection's group.
+const fetchConnectionModels = async (id) => {
+  let response;
+  try {
+    response = await fetch(withCwd(`/api/models?connection=${encodeURIComponent(id)}`),
+                           { headers: window.freehandAuthHeaders() });
+  } catch {
+    throw Object.assign(new Error(GONE), { code: "gone" });
+  }
+  return readResponse(response);
+};
 
 // ---- small things -------------------------------------------------------------------------------------------------
 const cap = (text) => text.charAt(0).toUpperCase() + text.slice(1);
@@ -301,7 +392,21 @@ const when = (ts) => {
 };
 const baseName = (path) => (/^[a-z]:|^\\\\/i.test(path) ? path.replaceAll("\\", "/") : path)
   .split("/").filter(Boolean).pop() || "/";
-const effortName = (effort) => ({ xhigh: "Extra high" })[effort] || cap(effort);
+// "none" is thinking off; a model that only turns thinking on or off is offered ["none", "high"]: off and on.
+const effortName = (effort, offered) => (effort === "none" ? "Off"
+  : effort === "high" && offered?.length === 2 && offered[0] === "none" ? "On"
+  : ({ xhigh: "Extra high" })[effort] || cap(effort));
+// The levels in order, as the server has them (session.fit_effort): the nearest offered one, a higher one on a tie,
+// and thinking is never turned off in place of a level.
+const LEVELS = ["none", "low", "medium", "high", "xhigh", "max"];
+function fitEffort(effort, offered) {
+  if (!offered?.length || offered.includes(effort)) return effort;
+  const at = LEVELS.includes(effort) ? LEVELS.indexOf(effort) : LEVELS.indexOf("high");
+  const on = offered.filter((e) => e !== "none"), choices = on.length ? on : offered;
+  const far = (e) => Math.abs(LEVELS.indexOf(e) - at);
+  return choices.reduce((best, e) => (far(e) < far(best) || (far(e) === far(best)
+    && LEVELS.indexOf(e) > LEVELS.indexOf(best)) ? e : best));
+}
 
 function applyTheme(theme = "dark") {
   if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
@@ -1140,7 +1245,7 @@ function userNode(ev) {
     const pics = el("div", "pics");
     for (const name of ev.pictures) {
       const img = el("img");
-      img.src = `/api/sessions/${view.session}/images/${name}`;
+      img.src = authURL(`/api/sessions/${view.session}/images/${name}`);
       img.alt = "attached image";
       img.loading = "lazy";
       pics.append(img);
@@ -1196,14 +1301,7 @@ async function fileMenu(anchor, sid, path, extra = []) {
       [info.reveal_label, () => fileAction(sid, path, "reveal")],
       ...extra,
       "-",
-      ["Download", () => {
-        const a = el("a");
-        a.href = `/api/sessions/${sid}/download?path=${encodeURIComponent(path)}`;
-        a.download = info.name;
-        document.body.append(a);
-        a.click();
-        a.remove();
-      }],
+      ["Download", () => { void downloadFile(sid, path, info.name); }],
       ["Copy path", () => copy(info.path, "file path copied")],
     ]);
   } catch (err) { toast(err.message); }
@@ -1222,19 +1320,27 @@ function fileClick(event) {
 
 // Every image entry point shares the same fitted, zoomable viewer; documents keep their side-panel tabs.
 const isImagePath = (path) => /\.(png|jpe?g|gif|webp)$/i.test(path);
+// Pictures shown together are stepped through together: one message's attachments, the composer's, one reply's.
+const PICTURES = ".pics > img, .image-preview > img, img.md-img[src]";
 function viewPicture(event) {
   const source = event.target.closest(".image-preview")?.querySelector("img")
     || (event.target.tagName === "IMG" ? event.target : null);
-  if (source) showPicture(source.currentSrc || source.src, source.alt);
+  if (!source) return;
+  let shown = [...(source.closest(".pics, #thumbs, .say")?.querySelectorAll(PICTURES) || [])];
+  if (!shown.includes(source)) shown = [source];
+  showPictures(shown.map((img) => ({ url: img.currentSrc || img.src, title: img.alt })), shown.indexOf(source));
 }
 
-function showPicture(url, title) {
+const showPicture = (url, title) => showPictures([{ url, title }], 0);
+function showPictures(pictures, at) {
   let cleanup = () => {};
   return openDialog((box, done) => {
     box.setAttribute("aria-label", "Image preview");
     const header = el("div", "picture-header");
-    const name = el("span", "picture-name file-name", title);
-    name.title = title;
+    const heading = el("div", "picture-title");
+    const name = el("span", "picture-name file-name");
+    const count = el("span", "picture-count");
+    heading.append(name);
     const controls = el("div", "picture-controls");
     const button = (cls, text, label, action) => {
       const b = el("button", `picture-control ${cls}`, text);
@@ -1253,17 +1359,24 @@ function showPicture(url, title) {
     controls.append(less, percent, more, actual, fit);
     const close = button("icon picture-close", "", "Close", () => done(null));
     close.append(icon("close"));
-    header.append(name, controls, close);
+    header.append(heading, controls, close);
     const stage = el("div", "picture-stage");
     stage.title = "Scroll to zoom · Drag to pan · Double-click to fit";
-    const img = el("img");
-    img.alt = title;
-    img.draggable = false;
-    stage.append(img);
     box.append(header, stage);
+    const step = (cls, glyph, label, by) => {
+      const b = button(`icon picture-step ${cls}`, "", label, () => show(at + by));
+      b.append(icon(glyph));
+      return b;
+    };
+    const earlier = step("picture-previous", "back", "Previous image", -1);
+    const later = step("picture-next", "chev", "Next image", 1);
+    if (pictures.length > 1) { heading.append(count); box.append(earlier, later); }
 
-    let scale = 1, x = 0, y = 0, fitted = true, loaded = false, alive = true, pinched = false;
+    let img = null;
+    let scale = 1, x = 0, y = 0, fitted = true, loaded = false, alive = true, pinched = false, swipe = null;
     const pointers = new Map();
+    // The picture follows the finger toward a neighbour; past either end there is none, so it only gives a little.
+    const pull = () => !swipe ? 0 : pictures[at - Math.sign(swipe.dx)] ? swipe.dx : swipe.dx / 3;
     const fitScale = () => Math.min(1, stage.clientWidth / img.naturalWidth, stage.clientHeight / img.naturalHeight);
     const minScale = () => Math.min(.05, fitScale());
     const clamp = (n, low, high) => Math.min(high, Math.max(low, n));
@@ -1278,7 +1391,7 @@ function showPicture(url, title) {
       img.style.maxWidth = img.style.maxHeight = "none";
       img.style.width = `${width}px`;
       img.style.height = `${height}px`;
-      img.style.transform = `translate(${x}px, ${y}px)`;
+      img.style.transform = `translate(${x + pull()}px, ${y}px)`;
       stage.classList.toggle("pannable", maxX > 0 || maxY > 0);
       percent.textContent = `${Math.max(1, Math.round(scale * 100))}%`;
       less.disabled = scale <= minScale();
@@ -1313,10 +1426,14 @@ function showPicture(url, title) {
       return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, distance: Math.hypot(a.x - b.x, a.y - b.y) };
     };
     stage.addEventListener("pointerdown", (event) => {
-      if (!loaded || event.button !== 0 || (event.pointerType !== "touch" && !stage.classList.contains("pannable"))) {
-        return;
-      }
+      const touch = event.pointerType === "touch", pannable = stage.classList.contains("pannable");
+      // A finger can still swipe past a picture that is loading or failed to; a mouse has the keys and buttons.
+      if (event.button !== 0 || (touch ? !loaded && pictures.length < 2 : !pannable)) return;
       pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      // One finger on a picture that fits has nothing to pan, so it steps instead. A second finger makes it a pinch.
+      const swiping = touch && pointers.size === 1 && pictures.length > 1 && !pannable;
+      if (swipe && !swiping) { swipe = null; paint(); }
+      if (swiping) swipe = { x: event.clientX, y: event.clientY, dx: 0, dy: 0 };
       stage.setPointerCapture(event.pointerId);
       stage.classList.add("dragging");
       if (pointers.size > 1) { pinched = true; event.stopPropagation(); }
@@ -1328,17 +1445,63 @@ function showPicture(url, title) {
       const after = gesture(), dx = after.x - before.x, dy = after.y - before.y;
       if (pointers.size > 1 && before.distance > 0) {
         zoom(scale * after.distance / before.distance, before.x, before.y, dx, dy);
+      } else if (swipe) {
+        swipe.dx = event.clientX - swipe.x; swipe.dy = event.clientY - swipe.y;
+        paint();
       } else { x += dx; y += dy; paint(); }
     });
     const release = (event) => {
       if (!pointers.delete(event.pointerId)) return;
       if (pinched) event.stopPropagation();
       if (!pointers.size) { stage.classList.remove("dragging"); pinched = false; }
+      const swiped = swipe;
+      swipe = null;
+      if (!swiped) return;
+      // A swipe is a deliberate sideways stroke that ends on the screen; a cancelled or short one springs back.
+      const by = event.type === "pointerup" && Math.abs(swiped.dx) >= 48 && Math.abs(swiped.dx) > Math.abs(swiped.dy)
+        ? -Math.sign(swiped.dx) : 0;
+      if (by && pictures[at + by]) show(at + by);
+      else paint();
     };
     for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) stage.addEventListener(type, release);
+    const show = (next) => {
+      if (next < 0 || next >= pictures.length) return;
+      at = next;
+      const { url, title } = pictures[at], held = document.activeElement;
+      name.textContent = name.title = title;
+      count.textContent = `${at + 1} / ${pictures.length}`;
+      earlier.disabled = at === 0;
+      later.disabled = at === pictures.length - 1;
+      // A disabled button swallows the keys pressed on it, so focus moves to the one that still steps.
+      if (held === earlier && earlier.disabled) later.focus();
+      if (held === later && later.disabled) earlier.focus();
+      loaded = false; fitted = true; scale = 1; x = y = 0; swipe = null;
+      pointers.clear();
+      stage.classList.remove("pannable", "dragging");
+      percent.textContent = "—";
+      const picture = img = el("img");
+      picture.alt = title;
+      picture.draggable = false;
+      // A picture stepped past must not answer for the one now shown.
+      picture.addEventListener("load", () => {
+        if (!alive || img !== picture) return;
+        loaded = true; paint();
+      }, { once: true });
+      picture.addEventListener("error", () => {
+        if (alive && img === picture) stage.replaceChildren(el("p", "picture-error", "Could not load this image."));
+      }, { once: true });
+      stage.replaceChildren(picture);
+      paint();
+      picture.src = url;
+    };
     box.onkeydown = (event) => {
-      if (composing(event) || event.ctrlKey || event.metaKey || event.altKey || !loaded) return;
-      if (["+", "="].includes(event.key)) zoom(scale * 1.25);
+      if (composing(event) || event.ctrlKey || event.metaKey || event.altKey) return;
+      const sideways = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
+      // Left and right pan a picture larger than the window; one that fits has nowhere to go but its neighbours,
+      // and those stay reachable past a picture that is still loading or failed to.
+      if (sideways && pictures.length > 1 && !stage.classList.contains("pannable")) show(at + sideways);
+      else if (!loaded) return;
+      else if (["+", "="].includes(event.key)) zoom(scale * 1.25);
       else if (event.key === "-") zoom(scale / 1.25);
       else if (event.key === "0") { fitted = true; x = y = 0; paint(); }
       else if (event.key === "1") zoom(1);
@@ -1349,18 +1512,10 @@ function showPicture(url, title) {
       } else return;
       event.preventDefault(); event.stopPropagation();
     };
-    img.addEventListener("load", () => {
-      if (!alive) return;
-      loaded = true; paint();
-    }, { once: true });
-    img.addEventListener("error", () => {
-      if (alive) stage.replaceChildren(el("p", "picture-error", "Could not load this image."));
-    }, { once: true });
     const resize = new ResizeObserver(paint);
     resize.observe(stage);
     cleanup = () => { alive = false; resize.disconnect(); pointers.clear(); };
-    paint();
-    img.src = url;
+    show(at);
   }, "picture").finally(() => cleanup());
 }
 
@@ -1381,7 +1536,7 @@ function bindReplyImages(node) {
       fallback.dataset.alt = img.alt;
       img.replaceWith(fallback);
     }, { once: true });
-    img.src = `/api/sessions/${view.session}/file?path=${encodeURIComponent(img.dataset.path)}`;
+    img.src = authURL(`/api/sessions/${view.session}/file?path=${encodeURIComponent(img.dataset.path)}`);
   }
 }
 
@@ -1968,7 +2123,7 @@ function previewIcon(name, label, action) {
 function previewFile(sid, path) {
   if (sid !== view.session) return;
   if (isImagePath(path)) {
-    void showPicture(`/api/sessions/${sid}/file?path=${encodeURIComponent(path)}`, baseName(path));
+    void showPicture(authURL(`/api/sessions/${sid}/file?path=${encodeURIComponent(path)}`), baseName(path));
     return;
   }
   drawerRequest++;
@@ -2000,7 +2155,7 @@ function drawFilePreview() {
     tab.panel?.remove();
     activeFile = fileTabs.filter((t) => t.sid === tab.sid).at(-1) || null;
     if (activeFile) drawFilePreview(); else closeDrawer();
-    void showPicture(`/api/sessions/${tab.sid}/file?path=${encodeURIComponent(tab.data.path)}`, tab.data.name);
+    void showPicture(authURL(`/api/sessions/${tab.sid}/file?path=${encodeURIComponent(tab.data.path)}`), tab.data.name);
     return;
   }
   const focusTabs = $("drawer-tools").contains(document.activeElement);
@@ -2107,9 +2262,9 @@ function drawFilePreview() {
         actions.append(open);
       }
       if (tab.info) {
-        const download = el("a", "btn", "Download");
-        download.href = `/api/sessions/${tab.sid}/download?path=${encodeURIComponent(tab.path)}`;
-        download.download = tab.info.name;
+        const download = el("button", "btn", "Download");
+        download.type = "button";
+        download.addEventListener("click", () => { void downloadFile(tab.sid, tab.path, tab.info.name); });
         actions.append(download);
       }
       empty.append(actions);
@@ -2126,7 +2281,7 @@ function drawFilePreview() {
       const frame = el("iframe", "preview-pdf");
       frame.title = tab.data.name;
       // Keep Chromium's native, selectable PDF renderer; its navigation chrome is opt-in, not another nested app.
-      frame.src = `/api/sessions/${tab.sid}/pdf?path=${encodeURIComponent(tab.path)}`
+      frame.src = authURL(`/api/sessions/${tab.sid}/pdf?path=${encodeURIComponent(tab.path)}`)
         + `#toolbar=${tab.pdfControls ? 1 : 0}&navpanes=0&pagemode=none&view=FitH`;
       panel.classList.add("pdf-document");
       panel.append(frame);
@@ -2176,6 +2331,17 @@ function drawFilePreview() {
   const selectedTab = tabs.querySelector('[aria-selected="true"]');
   if (focusTabs) selectedTab?.focus({ preventScroll: true });
   selectedTab?.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+
+// The line a search found, cut so the match is in view however long the line, and the match marked. *before* is
+// how much leads up to the match: less in the narrow sidebar than in Go anywhere.
+function hitLine(line, q, before = 24) {
+  let at = q ? line.toLowerCase().indexOf(q) : -1;
+  if (at > before) { line = "…" + line.slice(at - before); at = before + 1; }
+  const node = el("span", "line");
+  if (at < 0) { node.textContent = line; return node; }
+  node.append(line.slice(0, at), el("mark", "", line.slice(at, at + q.length)), line.slice(at + q.length));
+  return node;
 }
 
 function commandPalette() {
@@ -2232,7 +2398,7 @@ function commandPalette() {
         .sort((a, b) => (b.updated || 0) - (a.updated || 0));
       const groups = [
         ["Sessions", sessions.filter((s) => found || matches(s.title || "")).slice(0, 40).map((s) => ({
-          label: s.title || "(no title)", detail: s.project || "No project",
+          label: s.title || "(no title)", detail: s.project || "No project", line: found ? s.line : "",
           run: () => guard(openSession)(s.id),
         }))],
         ["Projects", (found ? found.projects : projects.filter((p) => matches(p.name))).filter((p) => !p.missing)
@@ -2265,8 +2431,11 @@ function commandPalette() {
           button.id = `palette-option-${i}`;
           button.setAttribute("role", "option");
           // a row's own shortcut is always shown; the Enter mark only on the row Enter would open
-          button.append(el("span", "name", item.label), el("small", "", item.detail),
-                        el("kbd", item.hint ? "" : "enter", item.hint || "↵"));
+          const name = el("span", "name", item.label);
+          // found in the conversation, not the title: the line it is in tells two sessions with like titles apart
+          const main = item.line ? el("span", "main") : name;
+          if (item.line) { button.classList.add("hit"); main.append(name, hitLine(item.line, q)); }
+          button.append(main, el("small", "", item.detail), el("kbd", item.hint ? "" : "enter", item.hint || "↵"));
           button.addEventListener("click", () => run(item));
           button.addEventListener("pointermove", () => { at = i; mark(); });
           results.append(button);
@@ -2529,6 +2698,64 @@ function modelName(name, text) {
   return span;
 }
 
+// The service beside Settings. Where it reports what is left of a plan (/api/workbench/limits), a ring shows its
+// shortest limit and hovering lists them all; a service that reports nothing is a name only.
+const serviceLimits = { name: null, item: null, at: 0, asking: false, drawn: "" };
+function limitName(w) {
+  return w.minutes >= 10080 ? "Weekly limit" : w.minutes >= 1440 ? `${Math.round(w.minutes / 1440)}-day limit`
+    : w.minutes ? `${Math.round(w.minutes / 60)}h limit` : "Limit";
+}
+function resetsIn(t) {
+  const mins = Math.max(0, Math.round((t * 1000 - Date.now()) / 60000)), d = Math.floor(mins / 1440);
+  const h = Math.floor(mins % 1440 / 60), m = mins % 60;
+  return `Resets in ${d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`}`;
+}
+function paintService() {
+  const name = serviceLimits.name, item = serviceLimits.item, node = $("service"), card = $("service-card");
+  const windows = item && item.state === "ok" ? item.windows : [];
+  const left = (w) => Math.round(100 - w.used_percent);
+  const ring = (n) => {
+    const mark = el("span", "quota-ring" + (n <= 10 ? " low" : ""));
+    mark.style.setProperty("--left", String(n));
+    return mark;
+  };
+  // the button is rebuilt only when what it shows changed: one rebuilt under the pointer loses the click in progress
+  const drawn = JSON.stringify([name, windows.map(left)]);
+  if (drawn !== serviceLimits.drawn) {
+    serviceLimits.drawn = drawn;
+    $("service-wrap").hidden = !name;
+    node.replaceChildren(el("span", "name", name || ""));
+    node.title = windows.length ? "" : "The service this conversation uses";
+    // the shortest window is the one a long task runs into first: of five hours and a week, the five hours
+    const first = [...windows].sort((a, b) => (a.minutes || Infinity) - (b.minutes || Infinity))[0];
+    if (first) node.prepend(ring(left(first)));
+  }
+  card.hidden = !windows.length;
+  if (!windows.length) return;
+  card.replaceChildren(el("b", "", item.plan ? `${name} · ${item.plan}` : name));
+  for (const w of windows) {
+    const row = el("span", "row");
+    row.append(ring(left(w)), el("span", "what", limitName(w)), el("span", "left", `${left(w)}% left`));
+    card.append(row);
+    if (w.resets_at) card.append(el("span", "when", resetsIn(w.resets_at)));
+  }
+}
+async function drawService(name, fresh = false) {
+  const changed = name !== serviceLimits.name;
+  if (changed) Object.assign(serviceLimits, { name, item: null, at: 0 });
+  paintService();
+  // asked when the service changes and again when looked at, at most once a minute (the server keeps it that long)
+  if (!name || serviceLimits.asking || !(changed || (fresh && Date.now() - serviceLimits.at > 60000))) return;
+  serviceLimits.asking = true;
+  try {
+    const found = await api("/api/workbench/limits");
+    if (name !== serviceLimits.name) return;
+    serviceLimits.item = (found.items || []).find((item) => item.service === name) || null;
+    serviceLimits.at = Date.now();
+    paintService();
+  } catch { /* the name stays; a ring that cannot be read is not drawn */ } finally { serviceLimits.asking = false; }
+}
+
 function drawModel() {
   const from = view.state || (view.overview && view.overview.ready ? view.overview : {});
   const chip = $("model");
@@ -2536,11 +2763,14 @@ function drawModel() {
   const next = (view.state ? view.state.pending : view.next) || {};
   const model = next.model || from.model || "", effort = next.reasoning_effort || from.reasoning_effort;
   chip.replaceChildren(modelName(model, modelLabel(model)));
-  if (effort) chip.append(el("span", "effort", effortName(effort)));
+  const offered = effortsFor(model);
+  if (effort && offered.length) chip.append(el("span", "effort", effortName(effort, offered)));
   chip.title = [model, !(next.model || next.reasoning_effort) ? "Model and reasoning effort"
     : view.state ? "Set when the model is done, for your next message" : "For the session your message starts",
   view.state?.account || ""].filter(Boolean).join("\n");          // which key and endpoint: asked, not always said
   chip.append(icon("down"));
+  // whose plan or key the open conversation uses (or a new one would), beside Settings where it is changed
+  drawService(from.service || "");
   chip.hidden = !from.model;
 }
 
@@ -2855,7 +3085,7 @@ function drawSessionLists() {
         || p.name.toLowerCase().includes(q)).map((s) => [s, p.name])).sort((a, b) => b[0].asked - a[0].asked);
     for (const [s, name] of hits) {
       const row = results.appendChild(sessionRow(s, name));
-      if (s.line) { row.classList.add("hit"); row.querySelector(".name").after(el("span", "line", s.line)); }
+      if (s.line) { row.classList.add("hit"); row.querySelector(".name").after(hitLine(s.line, q, 12)); }
     }
     if (!hits.length && !named.length) results.append(el("div", "empty", found ? "No session matches." : "Searching…"));
     drawActivity();
@@ -2985,8 +3215,8 @@ function sessionMenu(id, title, flags = {}, anchor = $("more"), extra = []) {
     [flags.archived ? "Unarchive" : "Archive", () => flagSession(id, "archived", !flags.archived)],
     [extra.length ? "More actions…" : "Export…", () => popMenu(anchor, [
       ...extra,
-      ["Export as a web page", () => { location.href = `/api/sessions/${id}/export`; }],
-      ["Export as Markdown", () => { location.href = `/api/sessions/${id}/export?format=md`; }],
+      ["Export as a web page", () => { void exportSession(id); }],
+      ["Export as Markdown", () => { void exportSession(id, "md"); }],
     ])],
     "-",
     ["Delete", () => deleteSession(id, title), "danger"],
@@ -3192,6 +3422,9 @@ let sessionReady = null;
 
 function stopListening() {
   sessionLoad += 1;                                  // even two loads of the same session can finish out of order
+  clearTimeout(view.assetTimer);
+  view.assetTimer = null;
+  view.assetTicket = "";
   notice("");
   if (dialog.open && dialog.classList.contains("rewind-dialog")) dialogResolve?.(null);
   view.reconnecting = false;
@@ -3311,6 +3544,9 @@ async function openSession(id, carry = false) {
     throw err;
   }
   if (!current()) return false;
+  if (!data.asset_ticket) throw new Error("This page is from a server that does not issue session tickets; reload it.");
+  view.assetTicket = String(data.asset_ticket);
+  scheduleAssetTicket(id, data.asset_ticket_expires_in);
   if (view.session !== id) {
     closeDrawer();
     if (carry) {
@@ -3347,7 +3583,7 @@ async function openSession(id, carry = false) {
   if (!current()) return false;
   refreshChanged();
   await new Promise((resolve) => {                // the stream is listening before anything is sent to the session
-    const stream = new EventSource(`/api/sessions/${id}/events`);
+    const stream = new EventSource(authURL(`/api/sessions/${id}/events`));
     view.stream = stream;
     const ready = () => {
       if (sessionReady === ready) sessionReady = null;
@@ -3737,7 +3973,8 @@ async function attachStored(names) {
   drawThumbs();
   for (const read of reads) {
     try {
-      const response = await fetch(`/api/sessions/${sid}/images/${read.name}`);
+      const response = await fetch(`/api/sessions/${sid}/images/${read.name}`,
+                                   { headers: window.freehandAuthHeaders() });
       if (!response.ok) throw new Error("This image could not be read back");
       const blob = await response.blob();
       const data = await new Promise((resolve, reject) => {
@@ -3805,7 +4042,7 @@ function waitingNode(entry) {
     const pics = el("div", "pics");
     for (const image of entry.images) {
       const img = el("img");
-      img.src = image.url || `/api/sessions/${sid}/queued-images/${image.picture}`;
+      img.src = image.url || authURL(`/api/sessions/${sid}/queued-images/${image.picture}`);
       img.alt = image.name;
       pics.append(img);
     }
@@ -3822,7 +4059,8 @@ function waitingNode(entry) {
       // Read attachments before withdrawing: a failed read must leave the message safely in the queue.
       const images = await Promise.all((entry.images || []).map(async (image) => {
         if (image.data) return image;
-        const response = await fetch(`/api/sessions/${sid}/queued-images/${image.picture}`);
+        const response = await fetch(`/api/sessions/${sid}/queued-images/${image.picture}`,
+                                     { headers: window.freehandAuthHeaders() });
         if (!response.ok) throw new Error("This image could not be read back");
         const blob = await response.blob();
         const url = await new Promise((resolve, reject) => {
@@ -3973,7 +4211,7 @@ const COMMANDS = [
   ["/rename", "give this session a title",
    () => (view.session ? renameSession(view.session, view.state.title) : toast("there is no session yet"))],
   ["/export", "save this session as a web page",
-   () => (view.session ? (location.href = at("export")) : toast("there is no session yet"))],
+   () => (view.session ? void exportSession(view.session) : toast("there is no session yet"))],
   ["/copy", "copy the model's last reply", () => copyLast()],
   ["/pin", "pin this session to the top of its project, or unpin it",
    () => (view.session ? flagSession(view.session, "pinned", !view.state.pinned) : toast("there is no session yet"))],
@@ -4117,9 +4355,9 @@ function help() {
 // does not start a session (nor ask whether the folder is trusted).
 const nextModel = () => ({ model: view.next?.model || view.overview?.model,
                            reasoning_effort: view.next?.reasoning_effort || view.overview?.reasoning_effort });
-const chooseNext = (key, value) => {
+const chooseNext = (key, value, scope) => {
   view.next = { ...(view.next || {}), [key]: value };
-  if (key === "model") view.next.models_scope = view.overview?.models_scope;
+  if (key === "model") view.next.models_scope = scope ?? view.overview?.models_scope;
   keep("next", view.next);
   drawModel();
 };
@@ -4158,6 +4396,7 @@ function prefetchModels() {
         return;
       }
       view.models = got.models || [];
+      view.modelEfforts = got.efforts || {};
       view.modelsError = null;
     })
     .catch((err) => { if (current() && !view.models) view.modelsError = err.message; })
@@ -4168,18 +4407,62 @@ function prefetchModels() {
 
 const modelNow = () => (view.state ? view.state.pending?.model || view.state.model : nextModel().model);
 
+// Recent and favorite models are kept per connection: one model ID on two services is two different choices.
+// The lists kept before, one for every connection, are what a connection shows until its own list is first
+// written, so nothing starred disappears; from then on each connection's lists are its own.
+const MODEL_LISTS = { recent: ["freehand.recentByConnection", "freehand.recentModels"],
+                      favorites: ["freehand.favoritesByConnection", "freehand.favoriteModels"] };
+const pickerConnection = () => (view.state ? view.state.connection : view.overview?.connection) || "current";
+const modelLists = (kind) => {
+  const all = recall(MODEL_LISTS[kind][0], {});
+  return all && typeof all === "object" && !Array.isArray(all) ? all : {};
+};
+const modelList = (kind, connection = pickerConnection()) => {
+  const own = modelLists(kind)[connection];
+  const names = Array.isArray(own) ? own : recall(MODEL_LISTS[kind][1], []);
+  return Array.isArray(names) ? names.filter((name) => typeof name === "string") : [];
+};
+const keepModelList = (kind, connection, names) => {
+  keep(MODEL_LISTS[kind][0], { ...modelLists(kind), [connection]: names });
+};
+
+const rememberModel = (picked, connection = pickerConnection()) => {
+  const recent = modelList("recent", connection).filter((n) => n !== picked);
+  keepModelList("recent", connection, [picked, ...recent].slice(0, 8));
+};
+
 const chooseModel = guard(async (picked) => {
   closeMenus();
   input.focus();                                      // back to writing the message the model was picked for
+  const before = effortNow();
   if (!view.session) {
     chooseNext("model", picked);
-    toast(`model: ${picked}, for this new session`);
+    const fitted = fitEffort(before, effortsFor(picked));
+    if (fitted !== before) chooseNext("reasoning_effort", fitted);
+    toast(`model: ${picked}, for this new session${effortChange(before, picked)}`);
   } else if (picked !== modelNow() || view.state.pending?.model) {
     setState((await api(at("config"), { key: "model", value: picked })).state);
-    toast(view.state.busy ? `model: ${picked}, from your next message` : `model: ${picked}`);
+    toast((view.state.busy ? `model: ${picked}, from your next message` : `model: ${picked}`)
+      + (view.state.busy ? "" : effortChange(before, picked)));
   }
-  const recent = recall("freehand.recentModels", []).filter((n) => n !== picked);
-  keep("freehand.recentModels", [picked, ...recent].slice(0, 8));
+  rememberModel(picked);
+});
+
+// Picking another connection's model on the new-session page makes that connection the default, as Settings'
+// "Make default" does, and keeps the picked model pending for the first message. A connection that has no default
+// model (the server's own rule: its saved model, or the provider's default) is activated with the picked model in
+// one request; the server sets only the model on the stored profile, so edits made elsewhere are never overwritten.
+const chooseConnectionModel = guard(async (connection, model) => {
+  const hasDefault = Boolean(connection.config.model || connection.default_model);
+  await api("/api/workbench/connection", { operation: "activate", id: connection.id,
+    ...(hasDefault ? {} : { model }) });
+  closeMenus();
+  const data = await loadOverview();                // the new default's models and scope, before the pick is set
+  chooseNext("model", model, data.models_scope);    // the pick's own answer: a newer reload cannot take it away
+  rememberModel(model, connection.id);
+  toast(hasDefault ? `New conversations will use ${connection.name} with ${model}`
+    : `Saved ${model} as ${connection.name}'s default; new conversations will use ${connection.name}`);
+  input.focus();
 });
 
 const setEffort = guard(async (effort) => {
@@ -4189,6 +4472,21 @@ const setEffort = guard(async (effort) => {
 });
 const effortNow = () => (view.state ? view.state.pending?.reasoning_effort || view.state.reasoning_effort
   : nextModel().reasoning_effort);
+// The efforts a model takes at this service. The server lists them for the open session's model, the default one
+// and every listed model; any other name (typed, or behind a gateway) is offered every level but "none".
+function effortsFor(model) {
+  if (view.state && model === modelNow() && view.state.efforts) return view.state.efforts;
+  if (view.modelEfforts?.[model]) return view.modelEfforts[model];
+  if (!view.state && model === view.overview?.model && view.overview?.efforts) return view.overview.efforts;
+  return view.overview?.default_efforts || ["low", "medium", "high", "xhigh", "max"];
+}
+// Said, not done quietly: a model that does not take the effort set gets the nearest one it does.
+function effortChange(before, model) {
+  const after = effortNow(), offered = effortsFor(model);
+  if (!before || !after || after === before || !offered.length) return "";
+  return ` · reasoning effort ${effortName(before)} → ${effortName(after, offered)} (${model} takes `
+    + `${offered.map((e) => effortName(e, offered)).join(", ")})`;
+}
 
 function pickModelAndEffort() {
   syncModels();
@@ -4205,71 +4503,178 @@ function pickModelAndEffort() {
   search.placeholder = "Search models";
   search.setAttribute("aria-label", "Search models");
   search.autocomplete = "off";
+  // a combobox whose options are the rows below: arrowing through them is announced and Enter on a group row
+  // switches the default connection, so the active row is named for assistive technology.
+  search.setAttribute("role", "combobox");
+  search.setAttribute("aria-expanded", "true");
+  search.setAttribute("aria-autocomplete", "list");
+  search.setAttribute("aria-controls", "model-list");
   const list = el("div", "model-list");
+  list.id = "model-list";
   list.setAttribute("role", "listbox");
   list.setAttribute("aria-label", "Models");
-  let shown = [], at = -1;
+  const groups = el("div", "model-groups");        // appended (role, label and all) only when there are groups
+  groups.id = "model-groups";
+  let shown = [], at = -1, lastQuery = null, seq = 0;
+  let groupOrder = [];                                // the other saved connections, in the overview's order
+  let mainName = "";                                  // the default connection's name, once groups are shown
+  const groupData = new Map();                        // connection id -> what its group shows, once it answered
   // a star on each model, as bookmarks have it: on the row under the pointer, and kept in sight once starred.
   // From the keyboard, Mod-D stars the highlighted one.
-  const favorites = new Set(recall("freehand.favoriteModels", []));
-  const toggleFavorite = (name) => {
+  // Each connection has its own stars: a group row's are that connection's, the list above the one it runs on.
+  const starredOn = (connection) => new Set(modelList("favorites", connection?.id ?? pickerConnection()));
+  const toggleFavorite = (name, connection = null) => {
+    const id = connection?.id ?? pickerConnection(), favorites = starredOn(connection);
     if (favorites.has(name)) favorites.delete(name); else favorites.add(name);
-    keep("freehand.favoriteModels", [...favorites]);
+    keepModelList("favorites", id, [...favorites]);
     draw();
-    at = shown.indexOf(name);
+    // back to the row that was clicked, not to another connection's row that lists the same model id
+    at = shown.findIndex((row) => row.name === name && row.connection === connection);
     mark();
     search.focus();
   };
+  // A connection's models with its favorites first, then the ones it used last, then the rest in listed order.
+  const ordered = (connection, available) => {
+    const favorites = [...starredOn(connection)].filter((name) => available.has(name));
+    const recent = modelList("recent", connection?.id ?? pickerConnection()).filter((name) => available.has(name));
+    return [...new Set([...favorites, ...recent, ...available])];
+  };
   const mark = () => {
-    list.querySelectorAll("button").forEach((b, i) => {
-    b.classList.toggle("on", i === at);
-    if (i === at) b.scrollIntoView({ block: "nearest" });
+    const buttons = [...list.querySelectorAll("button"), ...groups.querySelectorAll("button")];
+    buttons.forEach((b, i) => {
+      b.classList.toggle("on", i === at);
+      if (i === at) b.scrollIntoView({ block: "nearest" });
     });
+    const active = at >= 0 ? buttons[at] : null;
+    if (active) search.setAttribute("aria-activedescendant", active.id);
+    else search.removeAttribute("aria-activedescendant");
+  };
+  // One row shape for the default list and every group, so the search, the stars and the keyboard behave the same
+  // across them. A group row carries its connection and is never marked current: exactly one row is.
+  const modelRow = (name, listed, connection, index) => {
+    const now = modelNow();
+    const current = !connection && name === now;
+    const button = el("button", current ? "current" : "");
+    button.id = `model-option-${index}`;
+    button.type = "button";
+    button.tabIndex = -1;
+    button.setAttribute("role", "option");
+    button.setAttribute("aria-selected", String(current));
+    if (connection) button.dataset.connection = connection.id;
+    button.append(listed ? modelName(name, modelLabel(name)) : el("span", "name", `Use “${name}”`));
+    if (current) button.append(icon("check"));        // by the name, so the sources stay in one column
+    const source = listed ? modelSource(name) : "";
+    if (source) button.append(el("span", "source", source));
+    button.title = name;
+    if (listed) {                                     // a name only typed is not one to keep
+      const starred = starredOn(connection).has(name);
+      const star = el("span", starred ? "star on" : "star");
+      star.title = `${starred ? "Remove from favorites" : "Add to favorites"} (${MOD}D)`;
+      star.append(icon("star"));
+      button.append(star);
+    }
+    button.addEventListener("click", (event) => {
+      if (event.target.closest(".star")) toggleFavorite(name, connection);
+      else if (connection) chooseConnectionModel(connection, name);
+      else chooseModel(name);
+    });
+    button.addEventListener("pointermove", () => {
+      const i = [...list.querySelectorAll("button"), ...groups.querySelectorAll("button")].indexOf(button);
+      if (at !== i) { at = i; mark(); }
+    });
+    return button;
   };
   const draw = () => {
     const typed = search.value.trim(), q = typed.toLowerCase(), now = modelNow();
+    // The highlighted row's identity (name and connection) survives a redraw with the same query, so a late
+    // group answer cannot move it. On the first draw and whenever the query changed the initial rule runs: an
+    // exact id a group lists first (over the default list's first match), otherwise the first match of the
+    // query, otherwise the default connection's current model.
+    const queryChanged = lastQuery !== q;
+    const prev = !queryChanged && at >= 0 && at < shown.length ? shown[at] : null;
     const matches = (name) => `${name} ${modelLabel(name)}`.toLowerCase().includes(q);
     list.replaceChildren();
     const available = new Set(view.models || []);
     // Where discovery is unavailable, the configured model and explicitly typed names still work, not global history.
     if (view.models && !view.models.length && now) available.add(now);
-    const recent = recall("freehand.recentModels", []).filter((name) => available.has(name));
-    const starred = [...favorites].filter((name) => available.has(name));
+    const favorites = starredOn(null);
+    const recent = modelList("recent").filter((name) => available.has(name));
+    // With other connections' groups below, this list is one more group: named for its connection and ordered
+    // like the others, as Favorites/Recent/All models headings would read as every connection's.
+    const grouped = groupOrder.length > 0;
+    if (grouped) {
+      const heading = el("h3", "model-heading");
+      heading.append(mainName, " · ", el("span", "", "Default"));
+      list.append(heading);
+    }
     if (!view.models) list.append(el("p", "empty", view.modelsError || "Loading models…"));
-    shown = [...new Set([...starred, ...recent, ...available])].filter(matches);
-    if (typed && !shown.length) shown.push(typed);     // a deliberate custom ID, never an advertised service model
+    shown = ordered(null, available).filter(matches).map((name) => ({ name, connection: null }));
+    if (typed && !shown.length) shown.push({ name: typed, connection: null });
+    // A deliberate custom ID, never an advertised service model, still applies to the default connection.
     let section = "";
-    shown.forEach((name, i) => {
-      const listed = available.has(name);
+    shown.forEach((row, i) => {
+      const name = row.name, listed = available.has(name);
       const group = listed && favorites.has(name) ? "Favorites" : recent.includes(name) ? "Recent" : "All models";
-      if (group !== section) { list.append(el("h3", "model-heading", group)); section = group; }
-      const button = el("button", name === now ? "current" : "");
-      button.type = "button";
-      button.tabIndex = -1;
-      button.setAttribute("role", "option");
-      button.setAttribute("aria-selected", String(name === now));
-      button.append(listed ? modelName(name, modelLabel(name)) : el("span", "name", `Use “${name}”`));
-      if (name === now) button.append(icon("check"));  // by the name, so the sources stay in one column
-      const source = listed ? modelSource(name) : "";
-      if (source) button.append(el("span", "source", source));
-      button.title = name;
-      if (listed) {                                   // a name only typed is not one to keep
-        const starred = favorites.has(name);
-        const star = el("span", starred ? "star on" : "star");
-        star.title = `${starred ? "Remove from favorites" : "Add to favorites"} (${MOD}D)`;
-        star.append(icon("star"));
-        button.append(star);
-      }
-      button.addEventListener("click", (event) => {
-        if (event.target.closest(".star")) toggleFavorite(name); else chooseModel(name);
-      });
-      button.addEventListener("pointermove", () => { if (at !== i) { at = i; mark(); } });
-      list.append(button);
+      if (!grouped && group !== section) { list.append(el("h3", "model-heading", group)); section = group; }
+      list.append(modelRow(name, listed, null, i));
     });
     if (view.models && !view.models.length && !typed) {
       list.append(el("p", "empty", "This service does not list its models. Type a model's name to use it."));
     }
-    at = q ? (shown.length ? 0 : -1) : Math.max(shown.indexOf(now), shown.length ? 0 : -1);
+    // The same filter over the other connections' groups, each fetched on its own below. Groups are drawn in the
+    // order their answers arrived, the still-loading ones below: a late answer appends its rows, it never inserts
+    // them above rows already shown (a click aimed at one row then cannot land on another).
+    groups.replaceChildren();
+    const settled = groupOrder.filter((connection) => groupData.get(connection.id)?.state !== "loading");
+    settled.sort((x, y) => groupData.get(x.id).seq - groupData.get(y.id).seq);
+    const loading = groupOrder.filter((connection) => groupData.get(connection.id)?.state === "loading");
+    const order = [...settled, ...loading];
+    order.forEach((connection) => {
+      const data = groupData.get(connection.id);
+      const group = el("div", "model-group");
+      group.setAttribute("role", "group");
+      if (data.state === "loading") {
+        group.append(el("p", "empty", "Loading models…"));
+      } else if (data.state === "setup") {
+        group.append(el("p", "empty", "Add a key or sign in under Settings → Models."));
+      } else if (data.state === "error") {
+        group.append(el("p", "empty", data.message));   // the server's message, not a silent disappearance
+      } else {
+        const listed = new Set(data.models);
+        if (!listed.size && data.current) listed.add(data.current);
+        group.append(...ordered(connection, listed).filter(matches).map((name) => {
+          const index = shown.length;
+          shown.push({ name, connection });
+          return modelRow(name, listed.has(name), connection, index);
+        }));
+        if (!data.models.length && !q) group.append(el("p", "empty", "This connection lists no models."));
+      }
+      if (!group.childElementCount) return;              // the search filtered the group out, heading included
+      const heading = el("h3", "model-heading", connection.name);
+      heading.id = `model-group-${connection.id}`;      // the group is named by its heading, so a screen reader
+      group.prepend(heading);                            // tells apart the same model id in different groups
+      group.setAttribute("aria-labelledby", heading.id);
+      groups.append(group);
+    });
+    // The highlight is the row it was on (name and connection) across same-query redraws. Otherwise — the query
+    // changed, the row is gone, or nothing was highlighted yet — the initial rule: a namesake in another
+    // connection's group is never what Enter picks right after opening the panel.
+    at = prev ? shown.findIndex((row) => row.name === prev.name && row.connection === prev.connection) : -1;
+    if (at < 0) {
+      // An exact id the default connection lists keeps main's behaviour (Enter picks it there); only without
+      // one does an exact id another connection lists win — still over "Use “id”" and prefix matches.
+      const exactMain = q ? shown.findIndex((row) => !row.connection && available.has(row.name)
+        && row.name.toLowerCase() === q) : -1;
+      const exactGroup = q ? shown.findIndex((row) => row.connection && row.name.toLowerCase() === q) : -1;
+      if (exactMain >= 0) at = exactMain;
+      else if (exactGroup >= 0) at = exactGroup;
+      else {
+        const first = shown.findIndex((row) => !row.connection);
+        at = q ? (shown.length ? 0 : -1)
+          : Math.max(shown.findIndex((row) => row.name === now && !row.connection), first >= 0 ? first : -1);
+      }
+    }
+    lastQuery = q;
     mark();
   };
   search.addEventListener("input", draw);
@@ -4281,10 +4686,15 @@ function pickModelAndEffort() {
       mark();
     } else if (event.key === "Enter") {
       event.preventDefault();
-      if (shown[at]) chooseModel(shown[at]);
+      const pick = shown[at];
+      if (pick) {
+        if (pick.connection) chooseConnectionModel(pick.connection, pick.name);
+        else chooseModel(pick.name);
+      }
     } else if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "d") {
       event.preventDefault();
-      if (shown[at] && list.querySelectorAll("button")[at]?.querySelector(".star")) toggleFavorite(shown[at]);
+      const button = [...list.querySelectorAll("button"), ...groups.querySelectorAll("button")][at];
+      if (shown[at] && button?.querySelector(".star")) toggleFavorite(shown[at].name, shown[at].connection);
     }
   });
   const efforts = el("div", "efforts");
@@ -4293,8 +4703,10 @@ function pickModelAndEffort() {
     const row = el("div", "seg");
     row.setAttribute("role", "group");
     row.setAttribute("aria-label", "Reasoning effort");
-    for (const effort of view.overview.efforts) {
-      const button = el("button", effort === effortNow() ? "on" : "", effortName(effort));
+    const offered = effortsFor(modelNow());
+    if (!offered.length) row.append(el("span", "sub", "Set by the model"));
+    for (const effort of offered) {
+      const button = el("button", effort === effortNow() ? "on" : "", effortName(effort, offered));
       button.type = "button";
       button.setAttribute("aria-pressed", String(effort === effortNow()));
       button.addEventListener("click", () => { closeMenus(); setEffort(effort); });
@@ -4303,27 +4715,97 @@ function pickModelAndEffort() {
     efforts.append(row);
   }
   pop.append(search, list, efforts);
-  draw();
-  document.body.append(pop);
   const place = () => {
     const box = anchor.getBoundingClientRect();
     const room = Math.max(box.top, innerHeight - box.bottom) - 16;
-    list.style.maxHeight = `${Math.max(120, Math.min(340, room - (pop.offsetHeight - list.offsetHeight)))}px`;
+    if (groupOrder.length) {
+      // With groups, both boxes share the room: the list keeps at least 120px and the groups get the rest, up to
+      // 220px. Their heights are fixed from here on, so the panel's size and position stay put while the groups
+      // load and answers only fill the reserved space.
+      const fixed = pop.offsetHeight - list.offsetHeight - groups.offsetHeight;
+      const budget = room - fixed;
+      groups.style.height = `${Math.max(0, Math.min(220, budget - 120))}px`;
+      list.style.maxHeight = `${Math.max(120, Math.min(340, budget - groups.offsetHeight))}px`;
+    } else {
+      list.style.maxHeight = `${Math.max(120, Math.min(340, room - (pop.offsetHeight - list.offsetHeight)))}px`;
+    }
     const below = box.bottom + 6 + pop.offsetHeight < innerHeight;
     const left = Math.min(Math.max(box.right - pop.offsetWidth, 8), innerWidth - pop.offsetWidth - 8);
     pop.style.left = `${left}px`;
     pop.style.top = `${below ? box.bottom + 6 : Math.max(box.top - pop.offsetHeight - 6, 8)}px`;
     growFrom(pop, box, left, below);
   };
+  draw();
+  document.body.append(pop);
   place();
   search.focus({ preventScroll: true });
   watchMenu(pop, anchor);
   prefetchModels().then(() => { if (pop.isConnected) { draw(); place(); } });
+  if (!view.session) {
+    // The other saved connections' models, one request per connection so a slow one does not hold the others
+    // back — the default list's own request included. Only this panel's latest answers are drawn (guarded like
+    // prefetchModels is), so an answer arriving after the panel was closed or reopened, or after the context
+    // changed, is dropped.
+    const context = modelsContext();
+    const loadGroups = async () => {
+      const current = () => pop.isConnected && modelsContext() === context;
+      const appendGroups = () => {
+        groups.setAttribute("role", "listbox");
+        groups.setAttribute("aria-label", "Other connections' models");
+        pop.insertBefore(groups, efforts);
+        search.setAttribute("aria-controls", "model-list model-groups");
+      };
+      let overview;
+      try {
+        overview = await api("/api/workbench/connections");
+      } catch (err) {
+        if (current()) {
+          appendGroups();
+          groups.append(el("p", "empty", err.message));
+          place();
+        }
+        return;
+      }
+      if (!current()) return;
+      // Every overview item is a real connection (Settings' "Your connections" lists them all, the legacy
+      // "current" profile included); only the active one is already the default list above.
+      const others = (overview.items || []).filter((item) => item.id !== overview.active);
+      if (!others.length) return;                     // one connection: the panel is exactly as before
+      mainName = (overview.items || []).find((item) => item.id === overview.active)?.name || "";
+      groupOrder = others;
+      others.forEach((connection) => {
+        // Without credentials its list cannot be fetched — except an OpenAI-compatible service, which lists
+        // without a key (the same rule ui._fetch_models uses; its route error, if any, shows inline).
+        const canList = connection.credential?.ready || connection.config.provider === "openai-chat";
+        groupData.set(connection.id, canList ? { state: "loading" } : { state: "setup", seq: seq++ });
+      });
+      appendGroups();
+      draw();
+      place();
+      others.forEach((connection) => {
+        if (groupData.get(connection.id).state !== "loading") return;
+        const own = () => current() && groupData.get(connection.id)?.state === "loading";
+        fetchConnectionModels(connection.id).then((got) => {
+          if (!own()) return;
+          groupData.set(connection.id, { state: "ready", models: got.models || [], current: got.current,
+                                         seq: seq++ });
+          draw();                                      // the layout is fixed: answers only fill their group's rows
+        }).catch((err) => {
+          if (!own()) return;
+          groupData.set(connection.id, { state: "error", message: err.message, seq: seq++ });
+          draw();
+        });
+      });
+    };
+    loadGroups();
+  }
 }
 
 function pickEffort(anchor) {
-  popMenu(anchor, ["reasoning effort", ...view.overview.efforts.map((effort) => [
-    effort + (effort === effortNow() ? "  ✓" : ""), () => setEffort(effort)])]);
+  const offered = effortsFor(modelNow());
+  if (!offered.length) { toast(`The reasoning effort of ${modelNow()} is set by the model`); return; }
+  popMenu(anchor, ["reasoning effort", ...offered.map((effort) => [
+    effortName(effort, offered).toLowerCase() + (effort === effortNow() ? "  ✓" : ""), () => setEffort(effort)])]);
 }
 
 // ---- the drawer: changes, context ---------------------------------------------------------------------------------
@@ -4630,7 +5112,7 @@ function confirmRewind(id, n) {
     files.type = "checkbox";
     files.name = "revert-files";
     files.checked = true;
-    let desiredFiles = true, loading = true;
+    let desiredFiles = true, loading = true, conflicts = 0;
     label.append(files, el("span", "", "Revert file changes"));
     const listing = el("div", "rewind-files");
     const status = el("p", "rewind-status", "Loading changes…");
@@ -4650,7 +5132,9 @@ function confirmRewind(id, n) {
     const active = () => box.open && form.isConnected && view.session === id;
     form.addEventListener("submit", (event) => {
       event.preventDefault();
-      if (!confirm.disabled && active()) done(files.checked && !files.disabled ? "both" : "conversation");
+      const revert = files.checked && !files.disabled;
+      if (confirm.disabled || !active()) return;
+      done({ what: revert ? "both" : "conversation", force: revert && conflicts > 0 });
     });
     box.onkeydown = (event) => {
       if (event.key === "Enter" && event.target === box && !composing(event)) {
@@ -4658,10 +5142,17 @@ function confirmRewind(id, n) {
         if (!confirm.disabled) form.requestSubmit();
       }
     };
+    // Overwriting someone else's change to the same lines is a separate, named choice.
+    const relabel = () => {
+      confirm.firstChild.textContent = conflicts && files.checked && !files.disabled ? "Revert anyway" : "Confirm";
+      confirm.classList.toggle("danger", Boolean(conflicts && files.checked && !files.disabled));
+    };
+    relabel();
     files.addEventListener("change", () => {
       desiredFiles = files.checked;
       listing.classList.toggle("not-restoring", !files.checked);
       confirm.disabled = loading && desiredFiles;
+      relabel();
     });
     const load = async () => {
       status.textContent = "Loading changes…";
@@ -4681,6 +5172,8 @@ function confirmRewind(id, n) {
           const name = el("span", "file-name", file.path);
           name.title = file.path;
           row.append(mark, name);
+          if (file.conflict) row.append(el("span", "rewind-conflict", "Overwrites your changes"));
+          else if (file.kept) row.append(el("span", "rewind-kept", "Keeps your changes"));
           if (file.status === "A") row.append(el("span", "removed", "Delete"));
           else if (file.status === "D") row.append(el("span", "added", "Restore"));
           else if (file.binary) row.append(el("span", "", "Restore"));
@@ -4690,7 +5183,12 @@ function confirmRewind(id, n) {
         files.disabled = Boolean(data.off) || !data.files.length;
         files.checked = desiredFiles && !files.disabled;
         listing.classList.toggle("not-restoring", !files.checked);
-        status.textContent = data.off || (data.partial
+        conflicts = data.files.filter((file) => file.conflict).length;
+        relabel();
+        status.textContent = data.off || (conflicts
+          ? `${plural(conflicts, "file")} also changed after the agent edited ${conflicts > 1 ? "them" : "it"}, in the `
+            + "same places. Reverting replaces those changes; you can put them back afterwards."
+          : data.partial
           ? "Some file changes may not be listed. Files are checked again when you confirm."
           : data.files.length ? (data.legacy ? "Files are checked again when you confirm." : "")
             : "No file changes to revert.");
@@ -4743,9 +5241,9 @@ const rewind = guard(async (n, text) => {
     return;
   }
   notice("");
-  const what = await confirmRewind(id, n);
-  if (!what || !current()) return;
-  const done = await api(`/api/sessions/${id}/rewind`, { n, what });
+  const choice = await confirmRewind(id, n);
+  if (!choice || !current()) return;
+  const done = await api(`/api/sessions/${id}/rewind`, { n, what: choice.what, force: choice.force });
   if (!current()) return;
   if (done.conversation) drawHistory(done.history);
   setState(done.state);
@@ -4753,10 +5251,25 @@ const rewind = guard(async (n, text) => {
   if (done.pictures && done.pictures.length) await attachStored(done.pictures);   // its images, back with it
   if (!current()) return;
   keepDraft();
-  toast(done.conversation ? "rewound" : `${plural(done.files, "file")} restored`);
+  const overwritten = done.overwritten || [];
+  toast(overwritten.length ? `rewound; your changes to ${plural(overwritten.length, "file")} were replaced`
+    : done.conversation ? "rewound" : `${plural(done.files, "file")} restored`,
+  overwritten.length ? ["Put them back", putBack(id)] : null);
   refreshChanged();
   loadOverview().catch(() => {});
 }, true);
+
+// What a forced rewind replaced, back as the person had it.
+function putBack(id) {
+  return async () => {
+    try {
+      const done = await api(`/api/sessions/${id}/put-back`, {});
+      if (view.session === id) setState(done.state);
+      toast(`${plural(done.files.length, "file")} put back`);
+      refreshChanged();
+    } catch (error) { toast(error.message); }
+  };
+}
 
 // "Try again": the conversation back to before the person's message *n*, and *text* sent in its place with the
 // message's images. Not sent, the words and images go to the input.
@@ -4769,7 +5282,7 @@ const tryAgain = guard(async (n, text) => {
   drawHistory(done.history);
   setState(done.state);
   const pictures = done.pictures || [];
-  view.sentPics = pictures.length ? pictures.map((name) => `/api/sessions/${view.session}/images/${name}`) : null;
+  view.sentPics = pictures.length ? pictures.map((name) => authURL(`/api/sessions/${view.session}/images/${name}`)) : null;
   const sentState = view.state;
   try {
     await api(at("message"), { text, pictures });
@@ -4910,7 +5423,8 @@ function brandTile(names, initial) {
 // the brand of a service as the icon catalog names it: ChatGPT is OpenAI's, Anthropic shows Claude's spark (what
 // people know it by), a mainland endpoint its maker's
 // Kimi's coloured mark has a black K lost on a dark page: Moonshot's one-colour mark takes the text's colour
-const serviceBrand = (id) => ({ chatgpt: "openai", anthropic: "claude", kimi: "moonshot", "kimi-cn": "moonshot" })[id]
+const serviceBrand = (id) => ({ chatgpt: "openai", anthropic: "claude", kimi: "moonshot", "kimi-cn": "moonshot",
+  vertex: "vertexai" })[id]
   || String(id || "").replace(/-cn$/, "");
 // a service's tile: its brand, with the service named on it for styles that want it
 function serviceTile(id, initial) {
@@ -5502,6 +6016,10 @@ $("scrim").addEventListener("click", () => {
   if (app.classList.contains("nav")) { app.classList.remove("nav"); drawSideButtons(); } else closeDrawer();
 });
 $("settings").addEventListener("click", () => openSettings());
+$("service").addEventListener("click", () => openSettings("usage"));
+for (const kind of ["mouseenter", "focus"]) {
+  $("service").addEventListener(kind, () => drawService(serviceLimits.name || "", true));
+}
 $("model").addEventListener("click", () => pickModelAndEffort());
 $("drawer-close").addEventListener("click", closeDrawer);
 $("latest").addEventListener("click", () => {

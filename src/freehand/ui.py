@@ -25,6 +25,7 @@ from typing import Any
 from rich import box
 from rich._loop import loop_first
 from rich.console import COLOR_SYSTEMS, Console, Group
+from rich.containers import Lines
 from rich.markdown import (
     CodeBlock,
     Heading,
@@ -43,10 +44,10 @@ from freehand import (__version__, brand, cli, connections, export, hooks, input
                       usercommands)
 from freehand.runtime import auth, providers
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_mime, image_part, plan_signs
-from freehand.snapshots import SnapshotError, Snapshots
+from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
 from freehand.terminal_theme import TerminalTheme
 
-EFFORTS = ("low", "medium", "high", "xhigh", "max")
+EFFORTS = ("low", "medium", "high", "xhigh", "max")      # offered for a model whose levels are not known
 # the commands as /help groups them; the `/` menu lists them in this order
 COMMAND_GROUPS = [
     ("Conversation", {
@@ -67,7 +68,7 @@ COMMAND_GROUPS = [
     }),
     ("Model", {
         "/model": "switch the model",
-        "/effort": "reasoning effort: low, medium, high, xhigh or max",
+        "/effort": "reasoning effort, among those the model takes",
         "/usage": "this session's tokens and cost (and your ChatGPT plan's page)",
     }),
     ("Setup", {
@@ -118,7 +119,8 @@ NOT_VERBS = {"anything", "billing", "ceiling", "evening", "everything", "morning
 def compaction_note(data: dict[str, Any]) -> str:
     if data.get("error"):
         return "Context compaction skipped: " + str(data["error"])
-    return (f"Context compacted: {int(data.get('tokens_before') or 0):,} → "
+    head = "Context nearly full, compacted as a fallback" if data.get("fallback") else "Context compacted"
+    return (f"{head}: {int(data.get('tokens_before') or 0):,} → "
             f"~{int(data.get('estimated_tokens_after') or 0):,} tokens; original transcript archived")
 
 
@@ -223,6 +225,39 @@ def key_text(env: str) -> str:
         env and providers.api_key(env) else ""
 
 
+PLAN_SERVICES = ("ChatGPT plan", "GitHub Copilot")      # subscriptions: paid by the month, not by the token
+
+
+def service_text(cfg: dict[str, Any], kind: str = "") -> str:
+    """The service a session's requests go to, in a few words for the sidebar: whose plan or key is being used.
+    *kind* is the credential its last call was signed with, when it has made one."""
+    provider = str(cfg.get("provider") or "openai-responses")
+    base = str(cfg.get("api_base") or "").rstrip("/")
+    try:
+        own = str(getattr(providers.get(provider), "api_base", "") or "").rstrip("/")
+    except Exception:  # noqa: BLE001  a provider this version does not know
+        own = ""
+    if provider == providers.COPILOT:
+        return "GitHub Copilot"
+    if base and own and base != own:
+        # a server of the person's own is one service whichever API it is spoken to in: a gateway that serves GPT
+        # and Claude is not three
+        return urlparse_host(base)
+    if provider == "anthropic":
+        return "Anthropic API"
+    if provider == "openai-chat":
+        for spec in session.SERVICES.values():
+            if spec["provider"] == provider and str(spec.get("api_base") or "").rstrip("/") == base:
+                return f"{spec['label']} API"
+        return urlparse_host(base) if base else "No service set"
+    if kind == "chatgpt" or (not kind and plan_signs(cfg)):
+        return "ChatGPT plan"
+    return "OpenAI API"
+
+
+NAME_A_KEY = "--api-key-env names one"     # ends what plan_text says of another address that is sent no key
+
+
 def plan_text(agent: Agent) -> str:
     """How this session signs its requests: which credential, and the service when it is not the provider's own
     (a gateway). Its words match /status's list of credentials, so the two never seem to disagree."""
@@ -231,9 +266,12 @@ def plan_text(agent: Agent) -> str:
     base = str(agent.cfg.get("api_base") or "").rstrip("/")
     own = str(getattr(providers.get(provider), "api_base", "") or "").rstrip("/")
     via = f" via {urlparse_host(base)}" if base and own and base != own else ""
+    # The provider's own key is not sent to another address, so "set OPENAI_API_KEY" would not help there.
+    unnamed = f"no API key{via}: {NAME_A_KEY}" if via and not env else ""
     if provider == "anthropic":
         key = key_text(env)
-        return f"Anthropic API{via} · {key}" if key else "Anthropic API · no key: freehand login anthropic"
+        return (f"Anthropic API{via} · {key}" if key else f"Anthropic API · {unnamed}" if unnamed
+                else "Anthropic API · no key: freehand login anthropic")
     if provider == providers.COPILOT:
         return "Using GitHub Copilot subscription (official SDK)"
     if provider == "openai-chat":
@@ -245,7 +283,7 @@ def plan_text(agent: Agent) -> str:
         return f"Using {key_text(env)}{via}"
     if kind == "api_key":
         return f"Using an API key{via}"
-    return "Not signed in: /login, or set OPENAI_API_KEY"
+    return unnamed[0].upper() + unnamed[1:] if unnamed else "Not signed in: /login, or set OPENAI_API_KEY"
 
 
 def user_item_text(item: Any) -> str:
@@ -325,7 +363,7 @@ class Md(Markdown):
 
     def __init__(self, text: str, code_theme: Any = "ansi_dark") -> None:
         # show links as text and address: terminal hyperlinks (OSC 8) came out of the full screen as "8;id=…;https://…"
-        super().__init__(text, code_theme=code_theme, hyperlinks=False)
+        super().__init__(clean(text), code_theme=code_theme, hyperlinks=False)
 
 
 class Deferred:
@@ -404,6 +442,12 @@ def plain_line(line: str) -> str:
     return ESCAPES.sub("", line.expandtabs(4))
 
 
+def clean(text: Any) -> str:
+    """Text from the model or a command with terminal control sequences removed: written raw, they act on the
+    terminal (clear the screen, move the cursor, set the clipboard) instead of being read. Newlines and tabs stay."""
+    return ESCAPES.sub("", str(text))
+
+
 def paste_lines(data: str) -> int:
     """Lines in pasted text as an editor counts them: a newline at the end starts no line of its own."""
     return data.rstrip("\n").count("\n") + 1
@@ -440,10 +484,47 @@ def tail_lines(body: str, limit: int, hint: str = "") -> list[str]:
     return [f"… +{len(lines) - limit + 1} earlier lines{hint}"] + lines[-(limit - 1):]
 
 
+_rich_wrap = Text.wrap
+
+
+def _wrap(self: Text, console: Console, width: int, **kwargs: Any) -> Lines:
+    """Text.wrap, and on the full screen a mark at the end of each line it wrapped, which a copy joins to the next
+    (rich wraps a line of the text on its own and does not say where it did)."""
+    if not isinstance(console.file, tui.ScreenLog):
+        return _rich_wrap(self, console, width, **kwargs)
+    out = Lines()
+    for piece in self.split(allow_blank=True):
+        lines = list(_rich_wrap(piece, console, width, **kwargs))
+        if len(lines) > 1:
+            source = piece.copy()
+            source.expand_tabs(kwargs.get("tab_size", 8))
+            text, at = source.plain, 0
+            for k, line in enumerate(lines[:-1]):
+                shown, after = line.plain.strip(), lines[k + 1].plain.strip()
+                if not shown or not after:
+                    continue
+                at = text.find(shown, at)
+                end = at + len(shown) if at >= 0 else -1
+                nxt = text.find(after, end) if end >= 0 else -1
+                mark = tui.WRAP_JOIN if nxt == end >= 0 else tui.WRAP_SPACE
+                at = max(nxt, 0)
+                cut = len(line.plain.rstrip())
+                head, tail = line.divide([cut]) if cut < len(line) else (line, Text())
+                head.append(mark)
+                head.append_text(tail)
+                lines[k] = head
+        out.extend(lines)
+    return out
+
+
+Text.wrap = _wrap  # type: ignore[method-assign]
+
+
 def gutter(console: Console, mark: Text, body: Any, rest: Text | None = None) -> Text:
     """*body* rendered beside *mark* (before its first line) and *rest* (before the others; blank by default),
     without padding: no trailing spaces, and no blank lines above or below (rich puts them around lists and tables)."""
     rest = rest if rest is not None else Text(" " * mark.cell_len)
+    screen = isinstance(console.file, tui.ScreenLog)
     rows = []
     for line in console.render_lines(body, console.options.update(width=max(console.width - mark.cell_len, 10)), pad=False):
         segs = [seg for seg in line if not seg.control]
@@ -461,6 +542,8 @@ def gutter(console: Console, mark: Text, body: Any, rest: Text | None = None) ->
         if i:
             out.append("\n")
         out.append_text(mark if i == 0 else rest)
+        if screen:                         # a copy starts after it: the thread and the › are not the text
+            out.append(tui.TEXT_START)
         for seg in segs:
             out.append(seg.text, seg.style)
     return out
@@ -662,7 +745,7 @@ class Renderer:
         for i, line in enumerate(lines):
             t.append("\n" if i else "")
             t.append(indent, style="rule")
-            t.append(self.fit(line, len(INDENT) + 1), style=style_)
+            t.append(self.fit(clean(line), len(INDENT) + 1), style=style_)
         return t
 
     # ---- streamed text ------------------------------------------------------------------------------------------ #
@@ -715,7 +798,7 @@ class Renderer:
         if kind == "reasoning":
             self.flush_md()
             if line.strip():
-                self.c.print(self.threaded(Text(line, style="dim italic"), Text(PIPE + " ", style="rule")))
+                self.c.print(self.threaded(Text(clean(line), style="dim italic"), Text(PIPE + " ", style="rule")))
             return
         stripped = line.strip()
         if stripped.startswith(("```", "~~~")):
@@ -841,11 +924,11 @@ class Renderer:
             return
         self.close_line()
         self.gap("reasoning")
-        self.c.print(Text(" ◇ " + (past_tense(title) if finished else title)))
+        self.c.print(Text(" ◇ " + clean(past_tense(title) if finished else title)))
         if self.thinking == "full":
             for line in body.splitlines():
                 if line.strip():                          # under its title, which starts a cell left of a reply
-                    self.c.print(self.threaded(Text(line, style="dim italic"), Text(PIPE + " ", style="rule")))
+                    self.c.print(self.threaded(Text(clean(line), style="dim italic"), Text(PIPE + " ", style="rule")))
         self.spinner.start("thinking")
 
     # ---- people ------------------------------------------------------------------------------------------------- #
@@ -855,7 +938,7 @@ class Renderer:
         lines = text.splitlines() or [""]
         if len(lines) > 12:            # the end stays in sight: a question asked after a long paste is there
             lines = lines[:6] + [f"… {len(lines) - 9} more lines"] + lines[-3:]
-        body = Text("\n".join(lines), style="bold")
+        body = Text("\n".join(clean(line) for line in lines), style="bold")
         for label in attachments or []:
             body.append("\n⎿  " + label, style="dim")
         # a shaded band across the full width sets what you sent apart from the thread (the input stays clear)
@@ -873,12 +956,12 @@ class Renderer:
         not to the model, and its answer follows right under it."""
         self.close_line()
         self.gap("command", aside=True)
-        self.c.print(Deferred(lambda: gutter(self.c, Text(" › ", style="accent.bold"), Text(text))))
+        self.c.print(Deferred(lambda: gutter(self.c, Text(" › ", style="accent.bold"), Text(clean(text)))))
 
     def shell(self, command: str, rc: int, output: str) -> None:
         self.gap("shell")
         head = Text(" ! ", style="shell.bold")
-        head.append(command, style="shell")
+        head.append(clean(command), style="shell")
         self.c.print(head)
         # your own command between turns has no thread to hang on
         # you ran it to see it: most of a screen of it stays in sight, not the model's six lines
@@ -896,7 +979,7 @@ class Renderer:
     def notice(self, text: str, style_: str = "dim") -> None:
         self.close_line()
         self.gap("notice", aside=True)
-        self.c.print(self.threaded(Text(text, style=style_)))
+        self.c.print(self.threaded(Text(clean(text), style=style_)))
 
     def interrupted(self) -> None:
         if self.group and self.group.calls and self.group.calls[-1]["result"] is None:
@@ -911,7 +994,7 @@ class Renderer:
         """A tool call as (style, text) pieces that fit in *room* cells: $ and the command (its first line, cut
         where the room ends), or the tool's name and arguments."""
         if name in ("bash", "powershell"):
-            lines = str(args.get("command", "")).strip().splitlines() or [""]
+            lines = clean(args.get("command", "")).strip().splitlines() or [""]
             notes = []
             if len(lines) > 1:
                 notes.append(("dim", f" +{len(lines) - 1} line{'s' * (len(lines) > 2)}"))
@@ -922,7 +1005,7 @@ class Renderer:
                 pass
             room -= 2 + sum(len(text) for _, text in notes)
             return [("shell", "$ "), ("", tui.fit(lines[0], max(room, 12))), *notes]
-        shown = tui.fit(json.dumps(args, ensure_ascii=False), max(room - len(str(name)) - 2, 12))
+        shown = tui.fit(clean(json.dumps(args, ensure_ascii=False)), max(room - len(str(name)) - 2, 12))
         return [("bold", str(name)), ("", f"({shown})")]
 
     def header(self, name: str, args: dict[str, Any], meta: Text | None = None,
@@ -1034,7 +1117,7 @@ class Renderer:
         for line in tail_lines(body, FAILED_LINES, hint):
             t.append("\n")
             t.append(PIPE + "      ", style="rule")
-            t.append(self.fit(line, 9), style="dim")
+            t.append(self.fit(clean(line), 9), style="dim")
         return t
 
     def group_detail(self, g: Commands) -> Text:
@@ -1055,7 +1138,7 @@ class Renderer:
             for line in str(c["args"].get("command", "")).strip().splitlines()[1:]:
                 t.append("\n")
                 t.append(PIPE + "  ", style="rule")
-                t.append(self.fit("  " + line.expandtabs(4), 5))
+                t.append(self.fit(clean("  " + line.expandtabs(4)), 5))
             if c["result"] is None and not body.strip():
                 continue
             lines = body.rstrip("\n").splitlines() or ["(no output)"]
@@ -1064,7 +1147,7 @@ class Renderer:
             for line in lines:
                 t.append("\n")
                 t.append(INDENT, style="rule")
-                t.append(self.fit(line, len(INDENT) + 1), style="dim")
+                t.append(self.fit(clean(line), len(INDENT) + 1), style="dim")
         return t
 
     def result(self, name: str, args: dict[str, Any], ok: bool, lines: list[str]) -> None:
@@ -1085,7 +1168,7 @@ class Renderer:
             if status:
                 out.append("\n")
                 out.append(indent, style="rule")
-                out.append(status, style="err")
+                out.append(clean(status), style="err")
             return out
         self.c.print(Deferred(build))
 
@@ -1576,7 +1659,8 @@ class Interactive:
             sys.stdout.flush()
         self.banner()
         self.refresh_models_later()
-        warm_models(self.agent.cfg)                  # /model and Alt-P then open at once
+        if connections.saved_models(self.agent.cfg) is None:
+            warm_models(self.agent.cfg)              # /model and Alt-P then open at once
         self.prompt = self.make_prompt()
         self.pt_input, self.pt_output = self.prompt.app.input, self.prompt.app.output
         self.terminal_theme = TerminalTheme(self.pt_input, self.pt_output, self.terminal_appearance)
@@ -1597,7 +1681,7 @@ class Interactive:
                 # the conversation stays in the terminal's scrollback, as other coding agents leave it: on the
                 # alternate screen it went with it, and nothing of the session was left to scroll back to or find
                 for line in self.log.lines[-SCROLLBACK_LINES:]:
-                    sys.stdout.write(line.rsplit("\r", 1)[-1] + "\x1b[0m\n")
+                    sys.stdout.write(tui.MARKS.sub("", line.rsplit("\r", 1)[-1]) + "\x1b[0m\n")
                 sys.stdout.flush()
                 Console(highlight=False).print(Text(self.goodbye(), style="dim"), soft_wrap=True)
 
@@ -1788,7 +1872,12 @@ class Interactive:
         if self.busy:
             self.agent.queue_message(shared)
         else:
-            self.agent.add_user_context(shared)
+            try:
+                self.agent.add_user_context(shared)
+            except SessionBusy:
+                self.renderer.notice("The model is working on this session in another Freehand window or terminal; "
+                                     "this output was not shared.", "warn")
+                return
         later = "at its next step" if self.busy else "with your next message"
         self.renderer.info(Text(f"The model will see this output {later} (!! runs without sharing).", style="dim"))
 
@@ -1920,10 +2009,10 @@ class Interactive:
             text = session.context_block(self.cwd, project=self.trusted()) + text
             self.fresh = False
         t0 = time.time()
-        try:
-            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False)
-        except (Cancelled, KeyboardInterrupt):
-            self.agent.tools_gate = None
+
+        def stopped() -> None:
+            # Run by submit() while it still holds the session lock: saved after that, this could replace the turn
+            # another window had started meanwhile.
             # what the person read of a stopped reply is what the model goes on from, as in the browser
             cut = self._said.strip() if len(self.agent.items) == self._said_at else ""
             kept = said_item(self.agent.provider.name, cut) if cut else None
@@ -1934,6 +2023,11 @@ class Interactive:
                 self.agent.items.append(kept)
                 self.agent.save_transcript()
                 self.agent.save_meta()
+
+        try:
+            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped)
+        except (Cancelled, KeyboardInterrupt):
+            self.agent.tools_gate = None
             self._said = ""
             self.wait_stage(cut=True)
             self.renderer.interrupted()
@@ -1955,6 +2049,7 @@ class Interactive:
             return False
         ready.wait()
         self.agent.tools_gate = None
+        self.finish_snapshot()
         if self.snaps.disabled and not self.snap_warned:
             self.renderer.notice(self.snaps.disabled, "warn")
             self.snap_warned = True
@@ -1988,7 +2083,7 @@ class Interactive:
         path = self.dir / "config.json"
         cfg = json.loads(path.read_text(encoding="utf-8"))
         cfg[key] = value
-        path.write_text(json.dumps(cfg, indent=1) + "\n", encoding="utf-8")
+        session._atomic_write_json(path, cfg)
 
     def set_config(self, key: str, value: Any) -> None:
         self.set_session_config(key, value)
@@ -2033,7 +2128,7 @@ class Interactive:
             self.asking = None
 
     def say(self, text: str, style_: str = "") -> None:
-        self.renderer.info(Text(text, style=style_))
+        self.renderer.info(Text(clean(text), style=style_))
 
     # ---- rewind (Esc Esc) ------------------------------------------------------------------------------------------ #
     def messages(self) -> list[dict[str, Any]]:
@@ -2044,7 +2139,7 @@ class Interactive:
             return []
 
     def save_messages(self, records: list[dict[str, Any]]) -> None:
-        (self.dir / "messages.json").write_text(json.dumps(records, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        session._atomic_write_json(self.dir / "messages.json", records)
 
     def cut_point(self, record: dict[str, Any] | None, text: str, nth: int) -> int | None:
         """Where the transcript goes back to: before the message's item (and any notes sent with it). None when the
@@ -2100,7 +2195,12 @@ class Interactive:
         listing = ", ".join(p for _, p in changes[:20]) + (f" and {len(changes) - 20} more" if len(changes) > 20 else "")
         if "code" in what and record:
             try:
-                self.snaps.restore_to(record["commit"])
+                try:
+                    self.snaps.restore_to(record["commit"])
+                except SnapshotConflict as exc:
+                    if not self.overwrite_ok(exc):
+                        return
+                    self.snaps.restore_to(record["commit"], force=True)
             except SnapshotError as exc:
                 self.say(f"The files could not be restored: {exc}", "err")
                 return
@@ -2138,10 +2238,48 @@ class Interactive:
         if self.agent.items:
             self.replay(resumed=False, every=every)
 
+    def finish_snapshot(self) -> None:
+        """The turn's end, as the browser records it: undo and rewind then take back only the turn's own edits."""
+        entries = [] if self.snaps.disabled else self.snaps.entries()
+        if entries and not entries[-1].get("end"):
+            try:
+                self.snaps.finish(entries[-1]["commit"], self.snaps.diff(entries[-1]["commit"], max_chars=0)["to"])
+            except SnapshotError:
+                pass
+
+    def overwrite_ok(self, exc: SnapshotConflict) -> bool:
+        self.say(str(exc), "warn")
+        # No first: Enter by habit must not overwrite the person's own work
+        return self.select("Overwrite those changes too?", [("No, keep my changes", "nothing is restored"),
+                                                           ("Yes, overwrite them", "/undo right after puts them back")],
+                           filterable=False) == 1
+
+    def put_back(self) -> bool:
+        """After a forced rewind: offer the person's overwritten changes back. True when that was the undo."""
+        before, paths = self.snaps.overwritten or ("", [])
+        self.snaps.overwritten = None
+        listing = ", ".join(paths[:20]) + (f" and {len(paths) - 20} more" if len(paths) > 20 else "")
+        if not paths or self.select(f"Put back your changes to {tui.fit(listing, 60)} that the rewind replaced?",
+                                    [("No, undo the last turn instead", ""), ("Yes, put them back", "")],
+                                    filterable=False) != 1:
+            return False
+        try:
+            done = self.snaps.restore_paths(before, paths)
+        except SnapshotError as exc:
+            self.say(f"The files could not be restored: {exc}", "err")
+            return True
+        if done:
+            files = ", ".join(p for _, p in done[:20]) + (f" and {len(done) - 20} more" if len(done) > 20 else "")
+            self.agent.notes.append(f"[harness] the user put back their own changes to these files: {files}.")
+        self.say(f"Put back {len(done)} file{'s' * (len(done) != 1)}.", "dim")
+        return True
+
     def undo(self) -> None:
         self._wait_snapshot()
         if self.snaps.disabled:
             self.say(self.snaps.disabled, "warn")
+            return
+        if self.snaps.overwritten and self.put_back():
             return
         entries = self.snaps.entries()
         if not entries:
@@ -2167,7 +2305,12 @@ class Interactive:
             self.say("Kept.", "dim")
             return
         try:
-            _, done = self.snaps.undo() or (None, [])
+            try:
+                _, done = self.snaps.undo() or (None, [])
+            except SnapshotConflict as exc:
+                if not self.overwrite_ok(exc):
+                    return
+                _, done = self.snaps.undo(force=True) or (None, [])
         except SnapshotError as exc:
             self.say(f"The files could not be restored: {exc}", "err")
             return
@@ -2307,23 +2450,37 @@ class Interactive:
                         self.say(f"Switched to the {providers.FORMAT_NAMES[route['provider']]} API; the transcript "
                                  "was converted and earlier reasoning left out.", "dim")
             if arg:
+                effort = self.agent.cfg.get("reasoning_effort")
                 self.set_config("model", arg)
                 for key, value in session.model_changes(self.agent.cfg, arg).items():
                     self.set_session_config(key, value)
                 self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
                 self.set_session_config("context_window", self.agent.cfg["context_window"])
+                offered = session.model_efforts(self.agent.cfg)
+                if self.agent.cfg.get("reasoning_effort") != effort and offered:
+                    self.say(f"Reasoning effort: {effort_label(effort, offered)} → "
+                             f"{effort_label(self.agent.cfg.get('reasoning_effort'), offered)} "
+                             f"({arg} takes {efforts_text(offered)})", "dim")
             self.say(f"Model: {self.agent.cfg['model']}")
         elif cmd == "/effort":
+            offered = session.model_efforts(self.agent.cfg)
+            model = self.agent.cfg.get("model")
+            if not offered:
+                self.say(f"The reasoning effort of {model} cannot be set.", "dim")
+                return None
+            if arg == "off" or (arg == "on" and offered == ["none", "high"]):    # the names the picker shows
+                arg = "none" if arg == "off" else "high"
             if not arg:
                 current = str(self.agent.cfg.get("reasoning_effort"))
-                pick = self.select("Reasoning effort", [(e, "current" if e == current else "") for e in EFFORTS],
-                                   initial=EFFORTS.index(current) if current in EFFORTS else 2, filterable=False)
-                arg = EFFORTS[pick] if pick is not None else ""
-            if arg in EFFORTS:
+                pick = self.select("Reasoning effort", [(effort_label(e, offered), "current" if e == current else "")
+                                                        for e in offered],
+                                   initial=offered.index(current) if current in offered else 0, filterable=False)
+                arg = offered[pick] if pick is not None else ""
+            if arg in offered:
                 self.set_config("reasoning_effort", arg)
             elif arg:
-                self.say(f"effort must be one of {', '.join(EFFORTS)}", "err")
-            self.say(f"Reasoning effort: {self.agent.cfg.get('reasoning_effort')}")
+                self.say(f"{model} takes the effort {efforts_text(offered)}", "err")
+            self.say(f"Reasoning effort: {effort_label(self.agent.cfg.get('reasoning_effort'), offered)}")
         elif cmd == "/thinking":
             modes = Renderer.THINKING
             if not arg:
@@ -2459,14 +2616,19 @@ class Interactive:
                            subtitle=("Nothing to sign requests with yet. " if missing else "")
                            + "Pick how the model is reached; /login brings this list back.")
         if pick == 3:
-            other = [k for k in cli.KEY_SERVICES if k not in ("openai", "anthropic")]
-            rows = [(cli.KEY_SERVICES[k][0], str(session.SERVICES.get(k, {}).get("model") or "")) for k in other]
+            other = [k for k in (*cli.KEY_SERVICES, *cli.GOOGLE_SERVICES) if k not in ("openai", "anthropic")]
+            rows = [((cli.KEY_SERVICES.get(k) or cli.GOOGLE_SERVICES[k])[0],
+                     str(session.SERVICES.get(k, {}).get("model") or "")) for k in other]
             rows.append(("A gateway or a local server", "LiteLLM, Ollama, vLLM: how to set one up"))
-            got = self.select("Which service?", rows, subtitle="Its API key is asked for next and kept in auth.json.")
+            got = self.select("Which service?", rows, subtitle="Its API key (for Vertex AI, the project) is asked for "
+                                                               "next; a key is kept in auth.json.")
             if got is None:
                 return not missing
             if got < len(other):
-                self.login_key(other[got], default=True)
+                if other[got] in cli.GOOGLE_SERVICES:
+                    self.login_google(other[got])
+                else:
+                    self.login_key(other[got], default=True)
                 return self.adopt_credentials()
             self.say("A gateway (LiteLLM, OpenRouter) or a local server (Ollama, vLLM) is named in "
                      f"{short_path(session.settings_path())}: \"api_base\" and \"provider\", or \"gateway\" for one "
@@ -2475,7 +2637,14 @@ class Interactive:
             return not missing
         if pick == 4:
             import argparse
-            cli.login_copilot(argparse.Namespace(no_browser=False, default=True))
+            from freehand.runtime import copilot
+            # The question `freehand login copilot` asks, put before any device code is shown.
+            if self.select("Keep the GitHub sign-in in a file?", [("Continue", "shows a GitHub device code next"),
+                                                                 ("Cancel", "nothing is saved")],
+                           filterable=False, subtitle=copilot.storage_notice()) == 0:
+                cli.login_copilot(argparse.Namespace(no_browser=False, default=True, allow_plaintext=True))
+            else:
+                self.say("Copilot sign-in cancelled; nothing was saved.", "dim")
         elif pick == 0:
             self.login_chatgpt()
         elif pick in (1, 2):
@@ -2520,18 +2689,65 @@ class Interactive:
             self.say("You're using your ChatGPT plan — Freehand's requests count toward your ChatGPT plan "
                      f"usage. Manage usage: {auth.USAGE_URL}", "bold")
 
+    def ask_places(self, service: str, label: str) -> dict[str, str] | None:
+        """What the service's address leaves open (a region, a resource, a project); None when the person stops or
+        gives one that cannot be, and then nothing is saved."""
+        hints = {"region": "Where its models are called, like us-east-1 or eu-west-1.",
+                 "resource": "Your resource's name, as it appears in its endpoint address.",
+                 "project": "Your Google Cloud project's ID, as `gcloud config get project` shows it."}
+        places: dict[str, str] = {}
+        for place, offered in session.service_places(service).items():
+            answer = self.ask(f"{label} {place}", hints.get(place, ""), default=offered)
+            if answer is None:                                       # Esc: nothing asked for is saved
+                return None
+            places[place] = answer.strip()
+            problem = session.place_problem(place, places[place])
+            if problem:
+                self.say(f"{problem} Nothing was saved.", "dim")
+                return None
+        return places
+
+    def login_google(self, service: str) -> None:
+        """Point new sessions at a Vertex AI service: only its project is asked for, as requests are signed with the
+        person's Google Cloud sign-in."""
+        label, provider = cli.GOOGLE_SERVICES[service]
+        problem = auth.google_problem()
+        if problem == auth.GOOGLE_INSTALL:
+            self.say(problem, "dim")
+            return
+        places = self.ask_places(service, label)
+        if places is None:
+            return
+        dropped = session.set_default_provider(provider, session.service_settings(service, places))
+        gone = f" (removed the previous provider's {', '.join(dropped)})" if dropped else ""
+        self.say(f"New sessions use {label} in the project {places['project']}{gone}.", "ok")
+        if problem:
+            self.say(problem, "dim")
+
     def login_key(self, service: str, default: bool = False) -> None:
         """Ask for an API key without showing it and save it in auth.json: it goes from the masked field to the
         store and is never printed, logged or put in the input's history. *default*: the service was picked by
         name, so new sessions use it without a second question."""
         label, provider, name = cli.KEY_SERVICES[service]
+        places = self.ask_places(service, label)
+        if places is None:
+            return
+        preset = session.SERVICES.get(service) or {}
+        model = None
+        if preset.get("deployment"):
+            model = self.ask(f"{label} deployment name", "The name the model was given when it was deployed.",
+                             default=str(preset.get("model") or ""))
+            if not (model or "").strip():
+                return
+            model = model.strip()
         where = short_path(auth.Store().path)
         key = self.secret(f"{label} API key", f"Paste or type it; it is not shown. It is saved in {where}, which "
                                               "only your account can read.")
         if not key:
             self.say("No key given; nothing was saved.", "dim")
             return
-        said, other_default = cli.save_key(label, provider, name, key, default=default, service=service)
+        said, other_default = cli.save_key(label, provider, name, key, default=default, service=service,
+                                           places=places, model=model)
         del key
         self.say(f"{label} API key saved in {where}.", "ok")
         for line in said[1:]:
@@ -2542,10 +2758,7 @@ class Interactive:
                 ("Yes", f"new sessions use {label} and its models"),
                 ("No", f"keep the provider you have; `freehand --provider {provider}` uses this key")],
                 filterable=False) == 0:
-            preset = session.SERVICES.get(service) or {}
-            extra = {k: preset[k] for k in ("api_base", "api_key_env", "model")
-                     if k in preset and provider == providers.CHAT}
-            dropped = session.set_default_provider(str(provider), extra)
+            dropped = session.set_default_provider(str(provider), session.service_settings(service, places, model))
             where = short_path(session.settings_path())
             gone = f" (removed the previous provider's {', '.join(dropped)} from {where})" if dropped else ""
             self.say(f"New sessions use {label}{gone}.", "dim")
@@ -2816,8 +3029,12 @@ class Interactive:
             return
 
     def models(self) -> list[str]:
-        """The models to pick from. A gateway's list can take seconds: the screen says it is being fetched (and
+        """The models to pick from. A saved list is served as it is (Settings edits show at once, before the
+        per-process cache); otherwise a gateway's list can take seconds: the screen says it is being fetched (and
         what is typed meanwhile does not end up in the picker's filter); it is fetched once per API."""
+        saved = connections.saved_models(self.agent.cfg)
+        if saved is not None:
+            return list(saved)
         key = (self.agent.cfg.get("provider"), self.agent.cfg.get("api_base"))
         if self.model_cache.get(key):
             return self.model_cache[key]
@@ -2881,6 +3098,26 @@ def list_models(cfg: dict[str, Any]) -> list[str]:
     return got
 
 
+def effort_label(effort: Any, offered: list[str]) -> str:
+    """How a level is called: "none" is thinking off, and a model that only turns thinking on or off has on/off."""
+    if effort == "none":
+        return "off"
+    return "on" if offered == ["none", "high"] and effort == "high" else str(effort)
+
+
+def efforts_text(offered: list[str]) -> str:
+    names = [effort_label(e, offered) for e in offered]
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} or {names[-1]}"
+
+
+def models_reply(cfg: dict[str, Any]) -> dict[str, Any]:
+    """A model list for the browser (the connection's saved list when it has one), with the reasoning efforts each
+    listed model takes at this service."""
+    models = offered_models(cfg)
+    return {"models": models, "current": cfg.get("model"), "models_scope": models_scope(cfg),
+            "efforts": {name: session.model_efforts(cfg, name) for name in models if isinstance(name, str)}}
+
+
 def models_now(cfg: dict[str, Any]) -> list[str]:
     """The list at once when it was fetched before (fetched again in the background when old), else fetched now."""
     hit = _models_seen.get(models_key(cfg))
@@ -2888,6 +3125,12 @@ def models_now(cfg: dict[str, Any]) -> list[str]:
         return list_models(cfg)
     warm_models(cfg)
     return list(hit[1])
+
+
+def offered_models(cfg: dict[str, Any]) -> list[str]:
+    """The models a picker offers: the connection's saved list when it has one, else discovery now."""
+    saved = connections.saved_models(cfg)
+    return list(saved) if saved is not None else models_now(cfg)
 
 
 def warm_models(cfg: dict[str, Any]) -> None:
@@ -2921,9 +3164,14 @@ def _fetch_models(cfg: dict[str, Any]) -> list[str]:
     if gw:                                           # every model the gateway serves, whichever API it takes
         return [m["slug"] for m in auth.list_models(providers.api_key(str(gw.get("api_key_env") or "")),
                                                     str(gw["api_base"]))]
+    if cfg.get("auth") == "google":                  # Vertex AI lists no models for its Chat or Claude routes
+        raise connections.DiscoveryGuidance(auth.google_problem() or "Vertex AI does not list its models here; enter "
+                                            "a model ID, like google/gemini-4-neon or claude-opus-5-5.")
     official = str(cfg.get("api_base") or "").rstrip("/") == providers.get(providers.RESPONSES).api_base
     if provider == "openai-responses" and official and plan_signs(cfg):
-        token = auth.Store().access_token(timeout=5)
+        # Not shortened: the server rotates the refresh token before it answers, so a refresh cut off at 5 s leaves a
+        # retired token behind and the next refresh signs the person out.
+        token = auth.Store().access_token()
         models = session.refresh_models(token, cfg["api_base"], timeout=5)
         return [m["slug"] for m in models if m.get("visibility", "list") == "list" and m.get("slug")]
     key = None if cfg.get("auth") == "none" else providers.api_key(str(cfg.get("api_key_env") or ""))
@@ -3104,6 +3352,8 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
                         renderer.emit({"type": "result", "status": "error", "summary": problem,
                                        "session": str(session_dir)})
                     return 2, ""
+                trusted = agent.cfg.get("project_instructions", True) is not False
+                message = usercommands.expand(workdir, message, project=trusted, taken=COMMANDS) or message
                 status, summary = agent._submit_locked(message)
                 rc = 1 if status in ("error", "stopped_usage_limit") else 0
         except KeyboardInterrupt:

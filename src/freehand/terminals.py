@@ -21,11 +21,11 @@ class Terminal:
         import termios
         self._init_buffer(cwd, owner)
         self.fd, slave = os.openpty()
-        os.set_blocking(self.fd, False)
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
-        shell = os.environ.get("SHELL") or "/bin/bash"
-        env = {**os.environ, "TERM": "xterm-256color", "COLORTERM": "truecolor"}
         try:
+            os.set_blocking(self.fd, False)
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+            shell = os.environ.get("SHELL") or "/bin/bash"
+            env = {**os.environ, "TERM": "xterm-256color", "COLORTERM": "truecolor"}
             command = ([sys.executable, "__terminal__", shell] if getattr(sys, "frozen", False)
                        else [sys.executable, "-m", "freehand.terminal_child", shell])
             self.process = subprocess.Popen(command, cwd=cwd, stdin=slave, stdout=slave, stderr=slave,

@@ -71,7 +71,8 @@ class Stdio:
     """A server started as a process: one JSON message per line, in and out."""
 
     def __init__(self, spec: dict[str, Any]) -> None:
-        env = {**os.environ, **{str(k): expand(v) for k, v in (spec.get("env") or {}).items()}}
+        value = str if spec.get("_literal") else expand
+        env = {**os.environ, **{str(k): value(v) for k, v in (spec.get("env") or {}).items()}}
         argv = [str(spec["command"]), *map(str, spec.get("args") or [])]
         try:
             self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -80,6 +81,7 @@ class Stdio:
             raise McpError(f"could not start `{' '.join(argv)}` ({exc.strerror or exc})") from None
         self.inbox: queue.Queue[Any] = queue.Queue()
         self.errors: deque[str] = deque(maxlen=40)
+        self._broken = False
         threading.Thread(target=self._read, daemon=True).start()
         threading.Thread(target=self._drain, daemon=True).start()
 
@@ -90,9 +92,14 @@ class Stdio:
             if not line:
                 continue
             try:
-                self.inbox.put(json.loads(line))
+                message = json.loads(line)
+                if isinstance(message, dict):
+                    self.inbox.put(message)
+                else:
+                    self.errors.append(line)
             except ValueError:                       # a server that prints something else on stdout: not a message
                 self.errors.append(line)
+        self._broken = True
         self.inbox.put(None)
 
     def _drain(self) -> None:
@@ -104,12 +111,16 @@ class Stdio:
         tail = "\n".join(self.errors).strip()
         return f"; it said:\n{tail[-2000:]}" if tail else ""
 
+    def alive(self) -> bool:
+        return self.proc.poll() is None and not self._broken
+
     def send(self, message: dict[str, Any]) -> None:
         assert self.proc.stdin is not None
         try:
             self.proc.stdin.write((json.dumps(message) + "\n").encode("utf-8"))
             self.proc.stdin.flush()
         except (BrokenPipeError, OSError):
+            self._broken = True
             raise McpError("the server stopped" + self.said()) from None
 
     def receive(self, timeout: float) -> dict[str, Any]:
@@ -118,7 +129,11 @@ class Stdio:
         except queue.Empty:
             raise McpError(f"no answer from the server in {timeout:g} seconds" + self.said()) from None
         if message is None:
-            self.proc.wait(5)
+            self.inbox.put(None)
+            try:
+                self.proc.wait(min(timeout, 0.1))
+            except subprocess.TimeoutExpired:
+                raise McpError("the server closed its output before replying" + self.said()) from None
             raise McpError(f"the server stopped (exit status {self.proc.returncode})" + self.said())
         return message
 
@@ -136,7 +151,8 @@ class Http:
 
     def __init__(self, spec: dict[str, Any]) -> None:
         self.url = str(spec["url"])
-        self.headers = {str(k): expand(v) for k, v in (spec.get("headers") or {}).items()}
+        value = str if spec.get("_literal") else expand
+        self.headers = {str(k): value(v) for k, v in (spec.get("headers") or {}).items()}
         self.session: str | None = None
         self.version: str | None = None
         self.inbox: deque[dict[str, Any]] = deque()
@@ -156,6 +172,7 @@ class Http:
                 kind = (resp.headers.get("Content-Type") or "").split(";")[0].strip()
                 if kind == "text/event-stream":
                     data: list[str] = []
+                    wanted = message.get("id") if "method" in message else None
                     for raw in resp:
                         line = raw.decode("utf-8", "replace").rstrip("\r\n")
                         if line.startswith("data:"):
@@ -163,6 +180,9 @@ class Http:
                         elif not line and data:
                             self._take("\n".join(data))
                             data = []
+                            if wanted is not None and any(m.get("id") == wanted and "method" not in m
+                                                         and ("result" in m or "error" in m) for m in self.inbox):
+                                break
                     if data:
                         self._take("\n".join(data))
                 else:
@@ -238,12 +258,18 @@ class Client:
     def tools(self) -> list[dict[str, Any]]:
         found: list[dict[str, Any]] = []
         cursor = None
+        cursors: set[str] = set()
         for _ in range(50):                          # pages; no real server has this many
             page = self.request("tools/list", {"cursor": cursor} if cursor else None)
             found += [t for t in page.get("tools") or [] if isinstance(t, dict) and t.get("name")]
             cursor = page.get("nextCursor")
             if not cursor:
                 break
+            if not isinstance(cursor, str) or cursor in cursors:
+                raise McpError("the server returned an invalid or repeated tools/list cursor")
+            cursors.add(cursor)
+        else:
+            raise McpError("the server's tool list exceeded 50 pages; the list is incomplete")
         return found
 
     def call(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -261,30 +287,58 @@ def _socket_path(name: str, spec: dict[str, Any]) -> Path:
     # Unix socket paths are limited (~104 bytes on macOS), so keep the basename short.
     short = re.sub(r"[^A-Za-z0-9_.-]", "_", name)[:20]
     path = root / f"{short}-{sig}.sock"
-    if len(str(path)) > 96:
+    if len(os.fsencode(path)) > 96:
         path = Path(tempfile.gettempdir()) / f"fh-mcp-{os.getuid() if hasattr(os, 'getuid') else 0}-{sig}.sock"
     return path
 
 
 def _sock_call(sock_path: Path, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+    if isinstance(timeout, bool) or not (0 < timeout < float("inf")):
+        raise McpError("timeout must be a positive finite number")
+    body = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+    buf = bytearray()
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(timeout)
-        s.connect(str(sock_path))
-        s.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
-        s.shutdown(socket.SHUT_WR)
-        chunks: list[bytes] = []
-        while True:
-            chunk = s.recv(65536)
-            if not chunk:
-                break
-            chunks.append(chunk)
-    raw = b"".join(chunks).decode("utf-8", "replace").strip()
+        try:
+            s.connect(str(sock_path))
+            s.sendall(body)
+            s.shutdown(socket.SHUT_WR)
+            while chunk := s.recv(65536):
+                buf.extend(chunk)
+        except TimeoutError:
+            raise McpError(f"no answer from the server in {timeout:g} seconds") from None
+        except OSError as exc:
+            raise McpError(f"the persistent MCP proxy could not be reached ({exc.strerror or exc})") from None
+    raw = buf.decode("utf-8", "replace").strip()
     if not raw:
         raise McpError("the persistent MCP proxy closed without answering")
-    data = json.loads(raw)
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        raise McpError("the persistent MCP proxy returned an invalid reply") from None
+    if not isinstance(data, dict):
+        raise McpError("the persistent MCP proxy returned an invalid reply")
     if data.get("error"):
         raise McpError(str(data["error"]))
     return data
+
+
+def _client_alive(client: Client) -> bool:
+    return client.transport.alive() if isinstance(client.transport, Stdio) else True
+
+
+def _socket_id(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _unlink_socket(path: Path, ident: tuple[int, int] | None) -> None:
+    # Match device and inode so a dying daemon or racing client never removes a fresh daemon's socket.
+    if ident is not None and _socket_id(path) == ident:
+        path.unlink(missing_ok=True)
 
 
 def serve_daemon(name: str, spec: dict[str, Any], idle_s: float = DAEMON_IDLE_S) -> int:
@@ -294,9 +348,11 @@ def serve_daemon(name: str, spec: dict[str, Any], idle_s: float = DAEMON_IDLE_S)
     sock_path = _socket_path(name, spec)
     sock_path.unlink(missing_ok=True)
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock_id: tuple[int, int] | None = None
     old_umask = os.umask(0o177)
     try:
         srv.bind(str(sock_path))
+        sock_id = _socket_id(sock_path)
         os.chmod(sock_path, 0o600)
     finally:
         os.umask(old_umask)
@@ -304,9 +360,17 @@ def serve_daemon(name: str, spec: dict[str, Any], idle_s: float = DAEMON_IDLE_S)
     srv.settimeout(1.0)
     lock = threading.Lock()
     last_active = time.time()
+
+    def _release_socket() -> None:
+        try:
+            srv.close()
+        except OSError:
+            pass
+        _unlink_socket(sock_path, sock_id)
+
     try:
         with Client(name, {**spec, "persistent": False}) as client:
-            while time.time() - last_active < idle_s:
+            while time.time() - last_active < idle_s and _client_alive(client):
                 try:
                     conn, _ = srv.accept()
                 except socket.timeout:
@@ -323,29 +387,43 @@ def serve_daemon(name: str, spec: dict[str, Any], idle_s: float = DAEMON_IDLE_S)
                     try:
                         req = json.loads(buf.decode("utf-8", "replace") or "{}")
                         op = req.get("op")
+                        req_timeout = req.get("timeout")
                         with lock:
+                            client.timeout = (float(req_timeout)
+                                              if isinstance(req_timeout, (int, float))
+                                              and not isinstance(req_timeout, bool)
+                                              and 0 < req_timeout < float("inf")
+                                              else TIMEOUT_S)
                             if op == "ping":
-                                reply: dict[str, Any] = {"ok": True}
+                                reply: dict[str, Any] = (
+                                    {"ok": True} if _client_alive(client) else {"error": "the server stopped"}
+                                )
                             elif op == "tools":
                                 reply = {"tools": client.tools()}
                             elif op == "call":
                                 reply = {"result": client.call(str(req.get("tool") or ""),
                                                                dict(req.get("arguments") or {}))}
                             elif op == "stop":
+                                _release_socket()
                                 conn.sendall(b'{"ok":true}\n')
                                 break
                             else:
                                 reply = {"error": f"unknown op {op!r}"}
                     except Exception as exc:  # noqa: BLE001
                         reply = {"error": str(exc) or exc.__class__.__name__}
+                    dead = not _client_alive(client)
+                    if dead:
+                        # Release the path before replying so the next call starts a fresh daemon right away.
+                        _release_socket()
                     try:
                         conn.sendall((json.dumps(reply, ensure_ascii=False) + "\n").encode("utf-8"))
                     except OSError:
                         pass
+                    if dead:
+                        break
                 last_active = time.time()
     finally:
-        srv.close()
-        sock_path.unlink(missing_ok=True)
+        _release_socket()
     return 0
 
 
@@ -358,12 +436,15 @@ class PersistentClient:
 
     def _ensure(self) -> None:
         if self.sock.exists():
+            sock_id = _socket_id(self.sock)
             try:
                 _sock_call(self.sock, {"op": "ping"}, timeout=2.0)
                 return
             except (OSError, McpError, ValueError):
-                self.sock.unlink(missing_ok=True)
-        subprocess.Popen([sys.executable, "-m", "freehand", "mcp", "_daemon", self.name],
+                _unlink_socket(self.sock, sock_id)
+        # The desktop app's bundled CLI is a frozen binary that takes Freehand's arguments, not Python's -m.
+        prefix = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, "-m", "freehand"]
+        subprocess.Popen([*prefix, "mcp", "_daemon", self.name],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True)
         deadline = time.time() + min(15.0, self.timeout)
@@ -385,15 +466,18 @@ class PersistentClient:
         pass
 
     def tools(self) -> list[dict[str, Any]]:
-        return list(_sock_call(self.sock, {"op": "tools"}, self.timeout).get("tools") or [])
+        return list(_sock_call(self.sock, {"op": "tools", "timeout": self.timeout}, self.timeout).get("tools") or [])
 
     def call(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        return dict(_sock_call(self.sock, {"op": "call", "tool": tool, "arguments": arguments},
-                               self.timeout).get("result") or {})
+        payload = {"op": "call", "tool": tool, "arguments": arguments, "timeout": self.timeout}
+        return dict(_sock_call(self.sock, payload, self.timeout).get("result") or {})
 
 
 def open_client(name: str, spec: dict[str, Any], timeout: float = TIMEOUT_S) -> Any:
     """Use PersistentClient when *spec* opts into persistent stdio mode on a POSIX host, else a fresh Client."""
+    if "_acp_socket" in spec:
+        from freehand.acp_mcp import Remote
+        return Remote(name, spec, timeout)
     if spec.get("persistent") and not spec.get("url") and hasattr(socket, "AF_UNIX"):
         return PersistentClient(name, spec, timeout=timeout)
     return Client(name, spec, timeout=timeout)

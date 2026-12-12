@@ -158,6 +158,7 @@
     "Copied": "已复制",
     "Copy reply": "复制回复",
     "Show it whole": "完整显示", "Image preview": "图片预览", "Preview image": "预览图片",
+    "Previous image": "上一张", "Next image": "下一张",
     "Zoom in": "放大", "Zoom out": "缩小", "Zoom level": "缩放比例", "Actual size": "原始大小",
     "Fit": "适应", "Fit to window": "适应窗口", "Scroll to zoom · Drag to pan · Double-click to fit":
       "滚动缩放 · 拖动查看 · 双击适应窗口",
@@ -270,6 +271,9 @@
     "The model works on this session elsewhere; send once it is done": "模型正在别处处理此会话，完成后再发送",
     "Pin to the top": "置顶", "Search models": "搜索模型", "Models": "模型", "Favorites": "收藏",
     "Recent": "最近使用", "All models": "全部模型", "Loading models…": "正在加载模型…",
+    "Other connections' models": "其他连接的模型",
+    "This connection lists no models.": "该连接没有提供模型列表。",
+    "Add a key or sign in under Settings → Models.": "请前往 设置 → 模型 添加密钥或登录。",
     "This service does not list its models. Type a model's name to use it.":
       "该服务没有提供模型列表。输入模型名称即可使用。",
     "Kept in auth.json in Freehand's home, readable by your account only. A key is never shown again once saved.":
@@ -490,11 +494,17 @@
     "View options and actions": "显示选项与操作", "Folder actions": "文件夹操作", "Filter this folder": "筛选当前文件夹",
   });
   patterns.push(
+    [/^(\d+)% left$/, "剩余 $1%"], [/^Resets in (.+)$/, "$1 后重置"], [/^(\d+)h limit$/, "$1 小时限额"],
+    [/^(\d+)-day limit$/, "$1 天限额"], [/^Weekly limit$/, "每周限额"],
     [/^(.+) · Through your gateway$/, "$1 · 通过你的网关"],
     [/^(.+) · The (.+) API, at (.+)$/, "$1 · $2 接口，地址 $3"],
     [/^(.+) · The (.+) API$/, "$1 · $2 接口"],
     [/^The (.+) API, through your gateway$/, "$1 接口，经由你的网关"], [/^The (.+) API, at (.+)$/, "$1 接口，地址 $2"],
     [/^The (.+) API$/, "$1 接口"], [/^New conversation in (.+)$/, "在 $1 中新建会话"],
+    // a picker group pick, with the connection's name and the model both captured
+    [/^New conversations will use (.+) with (.+)$/, "新会话将使用 $1 的 $2"],
+    [/^Saved (.+) as (.+)'s default; new conversations will use (.+)$/,
+      "$1 已保存为 $2 的默认模型；新会话将使用 $3"],
     [/^New conversations will use (.+)$/, "新会话将使用 $1"], [/^Paste ([A-Z][A-Z0-9_]*)…$/, "粘贴 $1…"],
     [/^(.+) saved; new conversations will use it$/, "$1 已保存，新会话将使用它"],
     [/^Remove (.+)\?$/, "移除 $1？"], [/^(.+) removed$/, "已移除 $1"], [/^(.+) added$/, "已添加 $1"],

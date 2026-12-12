@@ -5,8 +5,18 @@ import re
 
 import pytest
 
+from freehand import __version__
+
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
+
+
+def test_desktop_package_and_lockfile_versions_match_the_cli():
+    package = json.loads((ROOT / "desktop" / "package.json").read_text())
+    lock = json.loads((ROOT / "desktop" / "package-lock.json").read_text())
+    assert package["version"] == __version__
+    assert lock["version"] == __version__
+    assert lock["packages"][""]["version"] == __version__
 
 
 def job(source, name):
@@ -44,7 +54,7 @@ def test_shared_checks_cover_supported_platforms_browser_runtime_install_and_dep
     assert "--python 3.9" in job(source, "runtime-python39")
     assert 'sh install.sh' in job(source, "install-script")
     dependencies = job(source, "desktop-dependencies")
-    commands = ("npm ci", "npm audit --audit-level=moderate", "npm run test:build-deps", "npm run test:updates")
+    commands = ("npm ci", "python3 ../.github/scripts/npm_audit.py", "npm run test:build-deps", "npm run test:updates")
     positions = [dependencies.index(command) for command in commands]
     assert positions == sorted(positions)
     assert "--omit" not in dependencies
@@ -96,6 +106,22 @@ def test_workflows_declare_least_privilege_permissions_and_pin_third_party_actio
     assert "if: runner.os == 'macOS' && !inputs.allow_unsigned" in desktop_release
 
 
+def test_signing_secrets_reach_only_the_macos_build_and_publish_drops_checkout_credentials():
+    source = (WORKFLOWS / "desktop-release.yml").read_text()
+    package = job(source, "package")
+    job_env = re.search(r"(?ms)^    env:\n(.*?)^    steps:", package).group(1)
+    assert "secrets." not in job_env                            # not to uv sync, npm ci or the tests
+    build = re.search(r"(?ms)^      - name: Build self-contained CLI and installers\n(.*?)(?=^      - )", package)
+    assert build
+    for name in ("MAC_CSC_LINK", "MAC_CSC_KEY_PASSWORD", "APPLE_API_KEY_ID", "APPLE_API_ISSUER"):
+        assert f"runner.os == 'macOS' && secrets.{name}" in build.group(1)
+    assert package.index("npm ci") < package.index("secrets.MAC_CSC_LINK")
+    publish = job(source, "publish")
+    checkout = publish.split("- uses: actions/checkout", 1)[1].split("- ", 1)[0]
+    assert "persist-credentials: false" in checkout
+    assert "npm ci --ignore-scripts" in publish
+
+
 def test_desktop_main_ipc_handlers_validate_trusted_sender():
     main = (ROOT / "desktop" / "main.js").read_text()
     blocks = re.findall(r"(?ms)^ipcMain\.(?:handle|on)\(\"([^\"]+)\",(.*?)(?=^\}\);|(?<=\);\n)|\Z)", main)
@@ -133,7 +159,7 @@ def test_packaging_uses_validated_sources_and_smoke_tests_the_native_bundle_inst
     package = job(source, "package")
     assert "needs: checks" in package
     assert "pytest" not in package and "pyflakes" not in package
-    for command in ("npm audit", "npm run test:build-deps", "npm run bundle:cli", "npx electron-builder"):
+    for command in ("npm_audit.py", "npm run test:build-deps", "npm run bundle:cli", "npx electron-builder"):
         assert command in package
     bundle = (ROOT / "desktop" / "scripts" / "bundle-cli.py").read_text()
     assert '[binary, "--version"]' in bundle and "FREEHAND_HOME" in bundle

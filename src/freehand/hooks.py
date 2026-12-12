@@ -10,6 +10,7 @@ Hooks let the person wire notifications, audit logs or policy checks without cha
 
 Each hook receives a JSON event object on stdin. A non-zero exit from `pre_bash` blocks the command and returns its
 stderr (or stdout) to the model as the refusal reason; other hooks are observational and never fail a turn.
+Freehand waits for the hook command itself; processes it starts in the background keep running after it exits.
 """
 from __future__ import annotations
 
@@ -52,22 +53,17 @@ def configured(event: str) -> list[dict[str, Any]]:
     return out
 
 
-def _run_hook(command: str, body: bytes, cwd: str | None, timeout: float) -> subprocess.CompletedProcess:
-    if os.name != "nt":
-        return subprocess.run(command, shell=True, input=body, capture_output=True, timeout=timeout, cwd=cwd)
-
-    with tempfile.TemporaryFile() as stdin, tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
-        stdin.write(body)
-        stdin.seek(0)
-        with shell.command_process(command, cwd=cwd, stdin=stdin, stdout=stdout, stderr=stderr) as (proc, stop):
-            try:
-                returncode = proc.wait(timeout)
-            except (subprocess.TimeoutExpired, KeyboardInterrupt):
-                stop()
-                raise
-        stdout.seek(0)
-        stderr.seek(0)
-        return subprocess.CompletedProcess(command, returncode, stdout.read(), stderr.read())
+def _hook_reason(stderr: Any, stdout: Any) -> str:
+    """The refusal reason from a non-zero hook: stderr if it has anything, else stdout (at most 64 KiB each)."""
+    for stream in (stderr, stdout):
+        try:
+            stream.seek(0)
+            text = stream.read(64 * 1024).decode("utf-8", "replace").strip()
+        except OSError:
+            text = ""
+        if text:
+            return text[:1000]
+    return ""
 
 
 def run_event(event: str, payload: dict[str, Any], cwd: Path | None = None, *, blocking: bool = False) -> str | None:
@@ -77,8 +73,27 @@ def run_event(event: str, payload: dict[str, Any], cwd: Path | None = None, *, b
         return None
     body = (json.dumps({"event": event, **payload}, ensure_ascii=False) + "\n").encode("utf-8")
     for spec in specs:
+        # Files, not pipes: run() waits for EOF on captured pipes, which a background process the hook started
+        # keeps open long after the hook itself exited, so the hook would be waited on until its timeout.
         try:
-            done = _run_hook(spec["command"], body, str(cwd) if cwd and cwd.is_dir() else None, spec["timeout_s"])
+            with tempfile.TemporaryFile() as stdin, \
+                    tempfile.TemporaryFile() as stdout, \
+                    tempfile.TemporaryFile() as stderr:
+                stdin.write(body)
+                stdin.seek(0)
+                directory = str(cwd) if cwd and cwd.is_dir() else None
+                if os.name == "nt":
+                    with shell.command_process(spec["command"], cwd=directory, stdin=stdin,
+                                               stdout=stdout, stderr=stderr) as (proc, stop):
+                        try:
+                            code = proc.wait(spec["timeout_s"])
+                        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                            stop()
+                            raise
+                else:
+                    code = subprocess.run(spec["command"], shell=True, stdin=stdin, stdout=stdout, stderr=stderr,
+                                          timeout=spec["timeout_s"], cwd=directory).returncode
+                reason = _hook_reason(stderr, stdout) if blocking and code != 0 else ""
         except subprocess.TimeoutExpired:
             if blocking:
                 return f"hook timed out after {spec['timeout_s']:g}s"
@@ -87,9 +102,8 @@ def run_event(event: str, payload: dict[str, Any], cwd: Path | None = None, *, b
             if blocking:
                 return f"hook could not run ({exc})"
             continue
-        if blocking and done.returncode != 0:
-            msg = (done.stderr or done.stdout).decode("utf-8", "replace").strip()
-            return msg[:1000] if msg else f"hook exited with status {done.returncode}"
+        if blocking and code != 0:
+            return reason or f"hook exited with status {code}"
     return None
 
 

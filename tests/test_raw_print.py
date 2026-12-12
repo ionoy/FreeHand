@@ -25,7 +25,7 @@ def test_raw_request(tmp_path, monkeypatch, capsys, provider, flag):
     elif provider == providers.ANTHROPIC:
         srv = FakeAnthropic([[text("ok")]])
         monkeypatch.setenv("ANTHROPIC_API_KEY", "offline-test")
-        argv = ["-p", task, flag]
+        argv = ["--api-key-env", "ANTHROPIC_API_KEY", "-p", task, flag]
         expected = [{"role": "user", "content": [text(task)]}]
     else:
         srv = FakeResponses([[say("ok")]])

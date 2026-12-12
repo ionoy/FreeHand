@@ -30,7 +30,7 @@ replaced by defaults and never written over.
 | `reasoning_effort` | `low`, `medium`, `high`, `xhigh`, `max` | `high` | written by `/effort`; `--effort` overrides it |
 | `service_tier` | a tier name or `null` | none | `openai-responses` only: explicit processing tier; unset omits it |
 | `api_base` | a URL | the provider's own | where requests go; the OpenAI ones include `/v1` |
-| `api_key_env` | a variable name | `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` | which key signs requests (see below) |
+| `api_key_env` | a variable name | the provider's own, at its own address | which key signs requests (see below) |
 | `auth` | `auto`, `chatgpt`, `api_key`, `none` | `auto` | `auto` uses the ChatGPT sign-in when there is one, else the key |
 | `request_extra` | an object | none | `openai-chat` only: extra fields for every request |
 | `mid_turn_steering` | `auto`, `true`, `false` | `auto` | send a message typed while the model works into its running response (Responses WebSocket mode); `auto`: the GPT-6 family at `api.openai.com`, in interactive sessions (see [usage](usage.md#steering-a-running-response)) |
@@ -38,7 +38,7 @@ replaced by defaults and never written over.
 | `request_max_retries` | 0–100 | `4` | retries for HTTP 5xx and failed request connections |
 | `stream_max_retries` | 0–100 | `5` | retries for interrupted responses, per transport |
 | `unbounded_connection_retries` | boolean | `true` | keep waiting for a lost remote network until stopped |
-| `stream_idle_timeout_ms` | milliseconds | `300000` | timeout waiting for response data |
+| `stream_idle_timeout_ms` | milliseconds | `300000` | timeout waiting for response data; a connection that sends only keep-alives gets four times as long |
 | `retry_budget_s` | seconds or `null` | `null` | optional cap on accumulated retry waits, excluding request time |
 | `gateway` | an object | none | one service for several model families: see [gateway.md](gateway.md) |
 | `mcp_servers` | `{"<name>": {...}}` | none | MCP servers, written by `freehand mcp add`: see [MCP servers](usage.md#mcp-servers) |
@@ -68,6 +68,18 @@ Selecting another saved connection edits it; it does not activate it. Switching 
 settings. The default connection cannot be deleted until another default is selected. Deleting a profile retains
 its saved keys (which may be shared) and existing conversations. Unsaved edits are confirmed before switching
 connections or service presets, and failed saves retain the draft and typed key.
+
+On the new-session page, the composer's model picker lists the other saved connections' models in a group under
+each connection's name; picking one there makes that connection the default, like **Make default** here, and uses
+the model for the new conversation. A connection without a default model gets the picked model saved as its
+default in the same step.
+
+**Model list** under an open connection keeps the connection's own model list: tick the models to offer (what the
+last connection check found, plus names typed into **Add model ID**) and **Save list**. The list is stored beside
+the profile's `name` and `config` in `config.json` (a `models` key), and the composer's model picker — in a
+conversation and on the new-session page — and the terminal's `/model` then offer exactly that list without asking
+the service. **Use the service's list** removes the key and pickers ask the service again; the connection check and
+**Load models** always ask the service live.
 
 **Model limits** are visible beside the model picker. Choosing or typing a known model ID fills its context
 window and output token limit from a bundled models.dev snapshot and the local metadata cache. This also works
@@ -242,7 +254,8 @@ A model may return nothing when no natural follow-up is implied; suggestions are
 
 ### Optional context compaction
 
-Context remains model-managed by default: Freehand does not summarize or remove history automatically.
+Context remains model-managed by default: Freehand does not summarize or remove history on a schedule. The one
+exception is a last-resort fallback, described below, for a context that would no longer fit the model's window.
 To opt into rolling automatic summaries, use **Settings → Context** in the browser or desktop app, or add this
 object to `~/.freehand/config.json` for new sessions:
 
@@ -278,6 +291,12 @@ their results. If a long task must be split, its early messages get a separate s
 tools and cannot receive live steering; messages typed during it remain queued for the task. This works with
 Responses, Anthropic Messages and Chat Completions, including compatible gateways; it does not use a provider's
 native compact endpoint or automatically select a different model.
+
+**Fallback.** While `enabled` is `false`, Freehand still summarizes the same way as a last resort, but only when
+the context exceeds the model's window less `reserve_tokens` (`threshold_tokens` is ignored; without a known window,
+only an overflow error triggers it), or when the service reports an overflow. A turn that reaches that point would
+otherwise end as *context full*; a model that keeps its own context short never reaches it. Small models with short
+windows are the case it is for.
 
 Summaries are **lossy** and incur additional model usage, included in normal totals and marked as `compaction`
 in the model-call journal. Thinking blocks are excluded from summary input; each older tool result is limited
@@ -320,6 +339,11 @@ A key is looked up by the name in `api_key_env`: first in the environment, then 
 `auth.json`, which only your account can read; a key in the environment is passed on to every command the model
 runs (unless `shell_environment_policy` leaves it out). `freehand status` shows which credentials are there without showing them.
 
+`OPENAI_API_KEY` and `ANTHROPIC_API_KEY` are sent only to OpenAI's and Anthropic's own addresses. With an `api_base`
+of your own (a gateway, a proxy, a local server, any `openai-chat` service) no key is sent unless `api_key_env`
+names one, so a key is never handed to a service it was not issued for. To send the OpenAI key through a proxy of
+yours, say so: `"api_key_env": "OPENAI_API_KEY"`.
+
 ### Commands, trust and hooks
 
 Freehand has no sandbox: commands run with your account's permissions. See the
@@ -331,6 +355,10 @@ Freehand has no sandbox: commands run with your account's permissions. See the
 | `hooks` | `{"<event>": [...]}` | none | user-only lifecycle hooks (`on_session_start`, `pre_bash`, `post_bash`, `post_turn`); non-zero `pre_bash` blocks the command |
 | `model_catalog_url` | URL or `null` | `https://models.dev/api.json` | catalog used by `freehand models --sync` for context windows and pricing; `null` disables sync |
 | `projects` | `{"<path>": "trusted" \| "untrusted"}` | none | your answers to "Do you trust the files in this folder?": whether its `AGENTS.md` and project skills are loaded |
+
+Freehand waits for a hook's own command; processes the hook starts in the background keep running after it exits.
+Redirect such a process's output (`cmd > /dev/null 2>&1 &`, or to a log file): otherwise what it prints is kept in a
+hidden temporary file until it exits.
 
 See [Trust and permissions](usage.md#trust-and-permissions).
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -204,6 +205,106 @@ def test_anthropic_transcript_helpers():
             {"role": "user", "content": [{"type": "text", "text": "b"}]},
             {"role": "user", "content": [{"type": "text", "text": "c"}]}]
     assert providers.Anthropic.cache_points([2, 3, 4], msgs) == [0, 2]
+
+
+def strict_pairing(reply):
+    """An Anthropic-compatible endpoint that does not join consecutive user messages: every tool_use needs its
+    tool_result in the one message right after it (the wording is the Messages API's own)."""
+    def respond(body):
+        msgs = body["messages"]
+        for i, m in enumerate(msgs):
+            calls = [b["id"] for b in m["content"] if b.get("type") == "tool_use"] \
+                if m["role"] == "assistant" and isinstance(m.get("content"), list) else []
+            after = msgs[i + 1]["content"] if i + 1 < len(msgs) and msgs[i + 1]["role"] == "user" else []
+            answered = {b.get("tool_use_id") for b in after if isinstance(b, dict) and b.get("type") == "tool_result"}
+            missing = [c for c in calls if c not in answered]
+            if missing:
+                return "error", 400, {"type": "error", "error": {"type": "invalid_request_error", "message":
+                                      f"messages.{i + 1}: `tool_use` ids were found without `tool_result` blocks "
+                                      f"immediately after: {', '.join(missing)}. Each `tool_use` block must have a "
+                                      "corresponding `tool_result` block in the next message."}}
+        return reply
+    return respond
+
+
+def result_ids(message):
+    return [b.get("tool_use_id") for b in message["content"] if b.get("type") == "tool_result"]
+
+
+def test_anthropic_parallel_tool_results_go_out_in_one_message(tmp_path, monkeypatch):
+    # #298: one user message per result is fine for Anthropic, which joins them; a compatible endpoint answers 400.
+    srv = FakeAnthropic([[tool_use("bash", 1, command="echo one"), tool_use("bash", 2, command="echo two")],
+                         strict_pairing([text("both ran")])])
+    try:
+        h = anthropic_session(tmp_path, srv.url, monkeypatch, model="deepseek-v4-pro", status_line=False)
+        assert load_runtime(h).Agent(h).run() == 0
+    finally:
+        srv.close()
+    assert len(srv.requests) == 2 and meta(h)["finish_summary"] == "both ran"
+    sent = srv.requests[1]["messages"]
+    at = next(i for i, m in enumerate(sent) if m["role"] == "assistant")
+    assert result_ids(sent[at + 1]) == ["toolu_bash_1", "toolu_bash_2"]
+    # The transcript keeps its shape: one message per result.
+    assert [result_ids(m) for m in transcript(h) if m["role"] == "user" and result_ids(m)] == [
+        ["toolu_bash_1"], ["toolu_bash_2"]]
+
+
+def test_anthropic_session_stuck_on_split_tool_results_continues(tmp_path, monkeypatch):
+    # A transcript written before the fix: the session was refused on every request and could not go on.
+    srv = FakeAnthropic([strict_pairing([text("back")])])
+    stuck = [{"role": "assistant", "content": [tool_use("bash", 1, command="a"), tool_use("bash", 2, command="b")]},
+             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_bash_1", "content": "a"}]},
+             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_bash_2", "content": "b"}]},
+             {"role": "user", "content": [text("go on")]}]
+    try:
+        h = anthropic_session(tmp_path, srv.url, monkeypatch, model="deepseek-v4-pro", status_line=False)
+        agent = load_runtime(h).Agent(h)
+        agent.start()
+        agent.items.extend(stuck)
+        agent.save_transcript()
+        agent.save_meta()
+        assert load_runtime(h).Agent(h).run() == 0
+    finally:
+        srv.close()
+    assert len(srv.requests) == 1 and meta(h)["finish_summary"] == "back"
+
+
+def test_anthropic_result_added_after_a_crash_joins_the_ones_already_there(tmp_path, monkeypatch):
+    # The process stopped between two parallel calls: the repaired result must not sit in a message of its own.
+    srv = FakeAnthropic([strict_pairing([text("resumed")])])
+    crashed = [{"role": "assistant", "content": [tool_use("bash", 1, command="a"), tool_use("bash", 2, command="b")]},
+               {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_bash_1", "content": "a"}]}]
+    try:
+        h = anthropic_session(tmp_path, srv.url, monkeypatch, model="deepseek-v4-pro", status_line=False)
+        agent = load_runtime(h).Agent(h)
+        agent.start()
+        agent.items.extend(crashed)
+        agent.save_transcript()
+        agent.save_meta()
+        assert load_runtime(h).Agent(h).run() == 0
+    finally:
+        srv.close()
+    assert len(srv.requests) == 1 and meta(h)["finish_summary"] == "resumed"
+    sent = srv.requests[0]["messages"]
+    at = next(i for i, m in enumerate(sent) if m["role"] == "assistant")
+    assert sorted(result_ids(sent[at + 1])) == ["toolu_bash_1", "toolu_bash_2"]
+
+
+def test_anthropic_joins_only_messages_made_of_tool_results():
+    result = lambda n: {"type": "tool_result", "tool_use_id": f"toolu_bash_{n}", "content": str(n)}  # noqa: E731
+    items = [{"role": "user", "content": [text("task")]},
+             {"role": "user", "content": [text("more")]},
+             {"role": "assistant", "content": [tool_use("bash", n, command="x") for n in (1, 2, 3)]},
+             {"role": "user", "content": [result(1)]},
+             {"role": "user", "content": [result(2)]},
+             {"role": "user", "content": [result(3), text("a note the model wrote next to its result")]},
+             {"role": "user", "content": [text("status")]}]
+    before = json.dumps(items)
+    agent = SimpleNamespace(items=items, cfg={"model": "claude-opus-5-5", "workdir": "/tmp"}, prompt="p", tools=[])
+    sent = providers.Anthropic().params(agent)["messages"]
+    assert [len(m["content"]) for m in sent] == [1, 1, 3, 2, 2, 1]
+    assert sent[3]["content"] == [result(1), result(2)] and sent[4] == items[5]
+    assert json.dumps(items) == before                          # the transcript is not rewritten
 
 
 def test_responses_and_chat_repair_tool_calls_without_a_result():
@@ -496,6 +597,34 @@ def test_vendor_request_fields_and_thinking_switches():
     assert providers.takes_system("claude-fable-5-2") is True
 
 
+def test_glm_5_2_and_later_receive_the_reasoning_effort():
+    # Z.ai documents reasoning_effort from GLM-5.2; GLM-5.3 and later always think, GLM-5.2 can still turn it off.
+    def body(model, effort, host="https://api.z.ai/api/paas/v4"):
+        return providers.Chat().body(_glm_stub(host, model, effort))
+
+    for model in ("glm-5.4", "glm-5.3-flash", "glm-5.3", "glm-6"):
+        on = body(model, "high", "https://open.bigmodel.cn/api/paas/v4")
+        assert on["thinking"] == {"type": "enabled"} and on["reasoning_effort"] == "high"
+        off = body(model, "none")
+        assert off["thinking"] == {"type": "enabled"} and "reasoning_effort" not in off
+    glm52 = body("glm-5.2", "max")
+    assert glm52["thinking"] == {"type": "enabled"} and glm52["reasoning_effort"] == "max"
+    glm52_off = body("glm-5.2", "none")
+    assert glm52_off["thinking"] == {"type": "disabled"} and "reasoning_effort" not in glm52_off
+    for model in ("glm-5.1", "glm-5", "glm-4.7"):
+        older = body(model, "high")
+        assert older["thinking"] == {"type": "enabled"} and "reasoning_effort" not in older
+
+
+def _glm_stub(api_base, model, effort):
+    class Stub:
+        cfg = {"api_base": api_base, "model": model, "reasoning_effort": effort, "send_reasoning": "auto"}
+        prompt = "sys"
+        tools: list = []
+        items = [{"role": "user", "content": "hi"}]
+    return Stub()
+
+
 def test_the_gateway_setting_picks_the_api_from_the_model_name(tmp_path):
     session.save_setting("gateway", {"api_base": "http://127.0.0.1:4000/v1", "api_key_env": "GW_KEY"})
     session.save_setting("model", "gw-gpt-6-astra")
@@ -682,3 +811,29 @@ def test_cancel_cuts_websocket_during_handshake(tmp_path, monkeypatch):
     finally:
         release.set()
         listener.close()
+
+
+def test_a_tool_result_written_as_content_parts_goes_out_as_a_string():
+    # A model may keep a tool result as content parts; a gateway that wants a string refuses it with HTTP 422.
+    chat = providers.Chat()
+    parts = [{"type": "input_text", "text": "README.md"}, {"type": "output_text", "text": " done"}]
+    items = [
+        {"role": "user", "content": [{"type": "input_text", "text": "list files"}]},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": parts},
+        {"role": "user", "content": [{"type": "input_text", "text": "thanks"}]},
+    ]
+    agent = SimpleNamespace(cfg={"api_base": "https://gateway.example/v1", "model": "m", "send_reasoning": "auto"},
+                            prompt="sys", items=items, tools=[])
+    sent = [m for m in chat.body(agent)["messages"] if m["role"] == "tool"]
+    assert sent == [{"role": "tool", "tool_call_id": "call_1", "content": "README.md done"}]
+    assert items[2]["content"] == parts                      # the transcript is not rewritten
+
+
+def test_a_tool_result_that_is_already_a_string_goes_out_unchanged():
+    chat = providers.Chat()
+    items = [{"role": "tool", "tool_call_id": "call_1", "content": "README.md"}]
+    agent = SimpleNamespace(cfg={"api_base": "https://gateway.example/v1", "model": "m", "send_reasoning": "auto"},
+                            prompt="sys", items=items, tools=[])
+    assert [m for m in chat.body(agent)["messages"] if m["role"] == "tool"] == items
