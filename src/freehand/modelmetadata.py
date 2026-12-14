@@ -10,6 +10,7 @@ import urllib.parse
 LIMITS = ("context_window", "max_output_tokens")
 # Freehand's reasoning effort levels, in order; "none" turns thinking off where a model allows that.
 LEVELS = ("none", "low", "medium", "high", "xhigh", "max")
+EFFORT_CHOICES = (*LEVELS, "persistent")
 DEFAULT_EFFORTS = ("low", "medium", "high", "xhigh", "max")      # what a model without published levels is offered
 # A service decides which levels a model takes, so they are kept per service: by the host of its API address, or by
 # the catalog's provider name where the catalog gives no address. Several names may serve one host, tried in order.

@@ -398,11 +398,13 @@ const effortName = (effort, offered) => (effort === "none" ? "Off"
   : ({ xhigh: "Extra high" })[effort] || cap(effort));
 // The levels in order, as the server has them (session.fit_effort): the nearest offered one, a higher one on a tie,
 // and thinking is never turned off in place of a level.
-const LEVELS = ["none", "low", "medium", "high", "xhigh", "max"];
+const LEVELS = ["none", "low", "medium", "high", "xhigh", "max", "persistent"];
 function fitEffort(effort, offered) {
-  if (!offered?.length || offered.includes(effort)) return effort;
+  if (!offered?.length) return effort === "persistent" ? "high" : effort;
+  if (offered.includes(effort)) return effort;
   const at = LEVELS.includes(effort) ? LEVELS.indexOf(effort) : LEVELS.indexOf("high");
-  const on = offered.filter((e) => e !== "none"), choices = on.length ? on : offered;
+  const levels = offered.filter((e) => e !== "none" && e !== "persistent");
+  const choices = levels.length ? levels : offered;
   const far = (e) => Math.abs(LEVELS.indexOf(e) - at);
   return choices.reduce((best, e) => (far(e) < far(best) || (far(e) === far(best)
     && LEVELS.indexOf(e) > LEVELS.indexOf(best)) ? e : best));
@@ -4376,6 +4378,7 @@ function syncModels() {
   if (view.modelsContext === context) return false;
   view.modelsContext = context;
   view.models = null;
+  view.modelEfforts = null;
   view.modelsError = null;
   view.modelsLoading = null;
   if (document.querySelector(".pop.models")) closeMenus();
@@ -4473,12 +4476,13 @@ const setEffort = guard(async (effort) => {
 const effortNow = () => (view.state ? view.state.pending?.reasoning_effort || view.state.reasoning_effort
   : nextModel().reasoning_effort);
 // The efforts a model takes at this service. The server lists them for the open session's model, the default one
-// and every listed model; any other name (typed, or behind a gateway) is offered every level but "none".
+// and every listed model; any other name (typed, or behind a gateway) is offered the default levels.
 function effortsFor(model) {
   if (view.state && model === modelNow() && view.state.efforts) return view.state.efforts;
   if (view.modelEfforts?.[model]) return view.modelEfforts[model];
   if (!view.state && model === view.overview?.model && view.overview?.efforts) return view.overview.efforts;
-  return view.overview?.default_efforts || ["low", "medium", "high", "xhigh", "max"];
+  const defaults = view.overview?.default_efforts || ["low", "medium", "high", "xhigh", "max"];
+  return view.overview?.persistent_models?.includes(model) ? [...defaults, "persistent"] : defaults;
 }
 // Said, not done quietly: a model that does not take the effort set gets the nearest one it does.
 function effortChange(before, model) {

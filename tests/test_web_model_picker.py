@@ -140,6 +140,26 @@ def test_lists_kept_before_show_on_each_connection_until_it_has_its_own(client, 
     assert page.eval("recall('freehand.favoriteModels', [])") == ["shared"]     # the old list is left as it was
 
 
+def test_persistent_effort_for_an_unlisted_astra_survives_session_creation(client, chrome_page, monkeypatch):
+    page = chrome_page
+    monkeypatch.setattr(ui, "models_now", lambda cfg: ["gpt-6.2-astra"])
+    start(page, client, wb.create(client))
+    page.eval("newConversation()")
+    page.eval("chooseModel('gpt-6.3-astra')")
+    picker(page)
+    assert page.eval("effortsFor(modelNow()).includes('persistent')")
+    page.eval("document.querySelector('.efforts .seg button:last-child').click()")
+    assert page.eval("effortNow()") == "persistent"
+    page.eval("chooseModel('gpt-6.2-astra')")
+    assert page.eval("effortNow()") == "max"
+    page.eval("chooseModel('gpt-6.3-astra')")
+    assert page.eval("effortNow()") == "max"
+    page.eval("setEffort('persistent')")
+    page.eval("ensureSession()")
+    cfg = client.hub.controller(page.eval("view.session")).agent.cfg
+    assert cfg["model"] == "gpt-6.3-astra" and cfg["reasoning_effort"] == "persistent"
+
+
 def test_pending_new_model_does_not_follow_a_default_connection_change(client, chrome_page, monkeypatch):
     page = chrome_page
     a, b = services(client, monkeypatch)

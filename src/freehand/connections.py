@@ -136,6 +136,7 @@ def overview() -> dict:
     data = materialize(session.read_settings())
     presets = [service_preset(name, spec) for name, spec in session.SERVICES.items()]
     items = [{"id": cid, "name": p["name"], "config": p["config"], "credential": credential(p["config"]),
+              "persistent_models": session.persistent_models(p["config"]),
               "default_model": session.DEFAULT_MODELS.get(p["config"].get("provider") or providers.RESPONSES),
               "models": p.get("models") if isinstance(p.get("models"), list) else None}
              for cid, p in data["connections"].items()]

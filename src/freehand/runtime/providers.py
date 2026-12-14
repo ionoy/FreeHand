@@ -269,6 +269,8 @@ class Responses:
             elif t == "message":
                 kept.append({"type": "message", "role": it.get("role", "assistant"), "id": it.get("id"),
                              "content": it.get("content", [])})
+                if it.get("phase"):
+                    kept[-1]["phase"] = it["phase"]
                 text += _text(it.get("content"))
             elif t == "function_call":
                 kept.append({k: it[k] for k in ("type", "id", "call_id", "name", "arguments") if k in it})
@@ -328,6 +330,9 @@ class Responses:
             "store": False, "include": ["reasoning.encrypted_content"],
             "stream": bool(cfg.get("stream", True)) or plan,       # a ChatGPT sign-in requires streaming
         }
+        if effort == "persistent":
+            body["reasoning"] = {"experimental": {"persistent": {"deadline": "24h"}}}
+            body["tools"] = [*body["tools"], {"type": "clock"}]
         if cfg.get("raw_print"):
             del body["tools"], body["parallel_tool_calls"]
             if not plan:  # the ChatGPT route expects the instructions field, even when empty

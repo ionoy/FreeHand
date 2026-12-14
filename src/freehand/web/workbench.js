@@ -1277,7 +1277,7 @@
       draw();
     },
     // Models, as a newcomer meets it: what new conversations will use and whether it works, the connections as
-    // rows that open in place (model from a list, effort from three steps, the key pasted where it is missing),
+    // rows that open in place (model from a list, effort, the key pasted where it is missing),
     // and adding one as two steps: pick a service, then sign in or paste its key. Everything else about a
     // connection (protocol, endpoint, gateway, limits) is under its Advanced settings, the full editor.
     async models(body, sid, options = {}) {
@@ -1665,11 +1665,13 @@
         rows.push(checkCard);
         rows.push(modelsCard);
         if (p.credential?.ready && !connectionChecks.has(p.id)) checkConnection(p.id, sid);
-        // effort in three steps, with the model's own default first
         const efforts = [["", tr("Default", "默认")], ["low", tr("Low", "低")], ["medium", tr("Medium", "中")],
           ["high", tr("High", "高")]];
         const effortNow = p.config.reasoning_effort || "";
-        if (effortNow && !efforts.some(([v]) => v === effortNow)) efforts.push([effortNow, effortNow]);
+        if (effortNow && effortNow !== "persistent" && !efforts.some(([v]) => v === effortNow)) {
+          efforts.push([effortNow, effortNow]);
+        }
+        if (p.persistent_models?.includes(modelOf(p))) efforts.push(["persistent", tr("Persistent", "持续")]);
         rows.push(sub(tr("Thinking", "思考强度"), tr("How hard the model thinks before it answers.",
           "模型回答前思考的深度。"), seg(efforts, effortNow, guard(async (v) => {
           await save(p, { reasoning_effort: v || null });

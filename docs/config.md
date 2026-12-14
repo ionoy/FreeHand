@@ -27,7 +27,7 @@ replaced by defaults and never written over.
 |---|---|---|---|
 | `provider` | `openai-responses`, `anthropic`, `openai-chat` | `openai-responses` | the API of new sessions; `--provider` overrides it for one |
 | `model` | a model name | `gpt-6.1-sol`, or `claude-opus-5-5` with `anthropic` | written by `/model`; `--model` overrides it |
-| `reasoning_effort` | `low`, `medium`, `high`, `xhigh`, `max` | `high` | written by `/effort`; `--effort` overrides it |
+| `reasoning_effort` | `none`, `low`, `medium`, `high`, `xhigh`, `max`, `persistent` | `high` | `/effort`, `--effort` |
 | `service_tier` | a tier name or `null` | none | `openai-responses` only: explicit processing tier; unset omits it |
 | `api_base` | a URL | the provider's own | where requests go; the OpenAI ones include `/v1` |
 | `api_key_env` | a variable name | the provider's own, at its own address | which key signs requests (see below) |
@@ -188,10 +188,14 @@ details. The **Try again** button resends the last user message after rewinding 
 
 ### Reasoning effort
 
-For providers with an effort field, Freehand sends the selected `reasoning_effort` unchanged. It does not
-upgrade or downgrade levels to fit a model. An unsupported level can return a provider error; choose a supported
-level explicitly. Provider-specific field names still differ. Models with only a thinking on/off switch do not
-have a numeric or named effort control. For Chat Completions, `request_extra` remains an explicit wire override.
+For `gpt-6.3-astra` on OpenAI Responses, choose **Persistent** in the effort picker or use
+`--effort persistent`. [Persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning)
+uses a 24-hour deadline and OpenAI’s hosted clock instead of a fixed effort. It can cost more than `max` and
+is unavailable in tool-free `--raw` mode.
+
+When switching models, Freehand fits the current effort to the nearest supported level. It never switches to
+persistent mode automatically. Models with only a thinking on/off switch do not have a numeric or named effort
+control. For Chat Completions, `request_extra` remains an explicit wire override.
 
 ### Progress updates
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import pytest
 
+from fakes import FakeResponses, say
 from freehand import cli, modelmetadata, session, ui
 from freehand.runtime import auth, providers
 from test_provider_conformance import _dummy_agent
@@ -75,6 +76,8 @@ def test_the_bundled_snapshot_has_the_levels_the_services_document():
     ("none", ["low", "high", "max"], "low"),
     ("max", ["none", "low", "medium", "high", "xhigh"], "xhigh"),
     ("high", ["low", "high"], "high"),
+    ("persistent", [], "high"),
+    ("max", ["high", "xhigh", "persistent"], "xhigh"),
     ("high", [], "high")])                                          # cannot be set: left as it is
 def test_an_effort_a_model_does_not_take_becomes_the_nearest_it_does(effort, offered, fitted):
     assert session.fit_effort(effort, offered) == fitted
@@ -115,6 +118,72 @@ def test_the_browser_is_offered_and_may_set_only_the_efforts_of_the_model(client
     monkeypatch.setattr(ui, "list_models", lambda cfg: ["kimi-k3.1-pro", "kimi-k2.7-code"])
     assert client.request(f"/api/sessions/{sid}/models")[1]["efforts"] == {
         "kimi-k3.1-pro": ["low", "high", "max"], "kimi-k2.7-code": []}
+
+
+def test_persistent_is_an_astra_responses_mode_even_after_catalog_sync(client, monkeypatch):
+    model = "gpt-6.3-astra"
+    session.save_setting("model", model)
+    assert client.request("/api/state")[1]["efforts"][-1] == "persistent"
+    catalog = {"openai": {"models": {model: {"reasoning": True, "reasoning_options": [
+        {"type": "effort", "values": ["low", "high", "max"]}]}}}}
+    monkeypatch.setattr(auth, "get_json", lambda *a, **kw: catalog)
+    session.sync_catalog()
+    assert client.request("/api/state")[1]["efforts"] == ["low", "high", "max", "persistent"]
+    sid = wb.create(client)
+    route = f"/api/sessions/{sid}/config"
+    effort = {"key": "reasoning_effort", "value": "persistent"}
+    assert client.request(route, effort)[1]["state"]["reasoning_effort"] == "persistent"
+    changed = client.request(route, {"key": "model", "value": "gpt-6.2-astra"})[1]["state"]
+    assert changed["reasoning_effort"] == "max"
+    assert client.request(route, effort)[0] == 409
+    cfg = {"api_base": "https://api.openai.com/v1", "provider": providers.CHAT}
+    assert "persistent" not in session.model_efforts(cfg, model)
+
+
+def test_persistent_cli_sends_a_deadline_and_hosted_clock_instead_of_fixed_effort(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    srv = FakeResponses([[say("done")]])
+    try:
+        assert cli.main(["--api-base", srv.url, "--model", "gpt-6.3-astra", "--effort", "persistent", "-p", "hi"]) == 0
+    finally:
+        srv.close()
+    body, = srv.requests
+    assert body["reasoning"] == {"experimental": {"persistent": {"deadline": "24h"}}}
+    assert {"type": "clock"} in body["tools"]
+    assert any(tool["type"] == "function" for tool in body["tools"])
+
+
+def test_persistent_cannot_be_used_in_raw_mode_even_as_a_saved_default(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "run_print", lambda *a, **kw: pytest.fail("must not start a session"))
+    session.save_setting("model", "gpt-6.3-astra")
+    assert cli.main(["--effort", "persistent", "--raw", "hi"]) == 2
+    session.save_setting("reasoning_effort", "persistent")
+    assert cli.main(["--raw", "hi"]) == 2
+
+
+def test_persistent_continuation_replays_timing_and_phase_without_executing_the_clock():
+    provider = providers.Responses()
+    agent = _dummy_agent("gpt-6.3-astra", effort="persistent")
+    agent.cfg["reasoning_summary"] = "auto"
+    output = [{"type": "reasoning_deadline", "deadline": "2026-12-08T14:00:00Z", "reason": "activated"},
+              {"type": "current_time_reminder", "current_time": "2026-12-07T14:00:00Z"},
+              {"type": "clock_call", "call_id": "clock_1"},
+              {"type": "clock_call_output", "call_id": "clock_1", "output": "2026-12-07T14:20:00Z"},
+              {"type": "message", "role": "assistant", "phase": "commentary", "content": []},
+              {"type": "function_call", "call_id": "tool_1", "name": "bash", "arguments": "{}"}]
+    agent.items, calls, _ = provider.digest({"output": output})
+    assert [call["call_id"] for call in calls] == ["tool_1"]
+    result = provider.tool_result("tool_1", "done")
+    agent.items.append(result)
+    body = provider.body(agent, plan=True)
+    assert body["input"] == [*output, result]
+    assert body["reasoning"] == {"summary": "auto", "experimental": {"persistent": {"deadline": "24h"}}}
+    assert body["tools"] == [*agent.tools, {"type": "clock"}]
+    agent.cfg["reasoning_effort"] = "max"
+    fixed = provider.body(agent, plan=True)
+    assert fixed["reasoning"] == {"summary": "auto", "effort": "max"}
+    assert {"type": "clock"} not in fixed["tools"]
 
 
 def test_the_command_line_refuses_an_effort_the_model_does_not_take(tmp_path, monkeypatch, capsys):
