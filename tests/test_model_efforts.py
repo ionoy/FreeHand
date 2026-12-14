@@ -162,6 +162,17 @@ def test_persistent_cannot_be_used_in_raw_mode_even_as_a_saved_default(tmp_path,
     assert cli.main(["--raw", "hi"]) == 2
 
 
+def test_chatgpt_persistent_uses_codex_effort_without_changing_tools_or_session():
+    agent = _dummy_agent("gpt-6.3-astra", effort="persistent")
+    agent.cfg["reasoning_summary"] = "auto"
+    tools = list(agent.tools)
+    body = providers.Responses().body(agent, plan=True)
+    assert body["reasoning"] == {"effort": "disabled", "summary": "auto"}
+    assert body["tools"] == tools
+    assert body["instructions"] == agent.prompt
+    assert agent.cfg["reasoning_effort"] == "persistent"
+
+
 def test_persistent_continuation_replays_timing_and_phase_without_executing_the_clock():
     provider = providers.Responses()
     agent = _dummy_agent("gpt-6.3-astra", effort="persistent")
@@ -176,7 +187,7 @@ def test_persistent_continuation_replays_timing_and_phase_without_executing_the_
     assert [call["call_id"] for call in calls] == ["tool_1"]
     result = provider.tool_result("tool_1", "done")
     agent.items.append(result)
-    body = provider.body(agent, plan=True)
+    body = provider.body(agent, plan=False)
     assert body["input"] == [*output, result]
     assert body["reasoning"] == {"summary": "auto", "experimental": {"persistent": {"deadline": "24h"}}}
     assert body["tools"] == [*agent.tools, {"type": "clock"}]

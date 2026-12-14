@@ -1512,7 +1512,7 @@ def main(argv: list[str] | None = None) -> int:
     if (args.session_effort or args.raw is not None) and not (args.cont or args.resume is not None):
         probe = session.new_config(cwd, interactive=False, overrides=overrides)
         if args.raw is not None and probe["reasoning_effort"] == "persistent":
-            print("Persistent reasoning requires the clock tool. Use -p instead of --raw.", file=sys.stderr)
+            print("Persistent reasoning is unavailable in --raw mode. Use -p instead.", file=sys.stderr)
             return 2
         offered = session.model_efforts(probe)
         if args.session_effort and args.session_effort not in offered:

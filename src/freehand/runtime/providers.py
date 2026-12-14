@@ -323,6 +323,8 @@ class Responses:
         items = [{k: v for k, v in it.items() if k != "id"} if it.get("type") in self.UNSENT_ID and "id" in it else it
                  for it in self.sendable(agent.items)]
         effort = cfg.get("reasoning_effort") or "medium"
+        if plan and effort == "persistent":
+            effort = "disabled"
         body: dict[str, Any] = {
             "model": deployment(cfg["model"], cfg.get("accounts")), "instructions": agent.prompt, "input": items, "tools": agent.tools,
             "parallel_tool_calls": bool(cfg.get("parallel_tool_calls", True)),

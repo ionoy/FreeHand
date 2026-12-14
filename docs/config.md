@@ -189,9 +189,12 @@ details. The **Try again** button resends the last user message after rewinding 
 ### Reasoning effort
 
 For `gpt-6.3-astra` on OpenAI Responses, choose **Persistent** in the effort picker or use
-`--effort persistent`. [Persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning)
-uses a 24-hour deadline and OpenAI’s hosted clock instead of a fixed effort. It can cost more than `max` and
-is unavailable in tool-free `--raw` mode.
+`--effort persistent`. It can cost more than `max` and is unavailable in tool-free `--raw` mode.
+
+- **ChatGPT sign-in:** Freehand sends Codex’s `disabled` effort value for Persistent. The subscription endpoint
+  rejects the hosted clock, so Freehand does not request a 24-hour deadline or add a clock tool.
+- **OpenAI API key:** [Persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning)
+  uses a 24-hour deadline and OpenAI’s hosted clock instead of a fixed effort.
 
 When switching models, Freehand fits the current effort to the nearest supported level. It never switches to
 persistent mode automatically. Models with only a thinking on/off switch do not have a numeric or named effort
