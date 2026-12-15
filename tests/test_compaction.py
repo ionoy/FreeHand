@@ -340,7 +340,11 @@ def test_compaction_notifications_survive_history_and_html_export(tmp_path):
     try:
         a, _ = agent(tmp_path, server.url)
         assert a.run_turn(interactive=True)[0] == "replied"
-        messages = control.history(a.h)
+        samples = []
+        messages = control.history(a.h, context=samples)
+        compacted, response = samples
+        assert compacted["estimated"] and 0 < compacted["tokens"] < compacted["compacted_from"]
+        assert response["tokens"] == 1001 and response["at"] >= compacted["at"]
         event = next(e for e in messages if e.get("type") == "compaction")
         assert "Context compacted:" in event["note"] and "archived" in event["note"]
         assert "Context compacted:" in export.export_html(a.h)

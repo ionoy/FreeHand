@@ -1607,6 +1607,7 @@ const CALL_THROUGH = new Set(["reasoning", "text", "tool_start", "assistant", "c
   "retry_end", "transport_fallback"]);
 
 function show(ev) {
+  if (ev.type === "context_sample") return contextGraph.add(ev);
   if (ev.type === "user") {
     // History and a live echo can name the same message; identical text in another turn is still a new one.
     const key = !ev.queued && Number.isSafeInteger(ev.n) ? `turn:${ev.n}`
@@ -1851,7 +1852,7 @@ function showEvent(ev) {
       if (view.replaying) break;
       const top = log.scrollTop, stick = nearBottom();
       drawHistory(ev.history, atWork(ev.state));
-      setState(ev.state);
+      setState(ev.state, ev.context_history);
       if (!stick) { view.stuck = false; log.scrollTop = top; syncLatest(); }   // where the person was reading
       // "send it once that turn is done": it is done, and the note would stay to say otherwise
       if (!ev.state.elsewhere && $("notice").textContent.includes("another Freehand window or terminal")) notice("");
@@ -2586,7 +2587,8 @@ function setStopping(on) {
   view.state = { ...view.state, stopping: Boolean(on && view.state.busy) };
   drawStopping();
 }
-function setState(state) {
+function setState(state, samples) {
+  if (!state || samples) contextGraph.reset(samples || [], state?.context_window);
   view.state = state;
   if (syncModels() && state) prefetchModels();
   syncWaiting(state);
@@ -3570,7 +3572,7 @@ async function openSession(id, carry = false) {
   if (location.hash !== `#${id}`) history.pushState(null, "", `#${id}`);    // Back goes to the one before
   setState(null);
   drawHistory(data.history, atWork(data.state));
-  setState(data.state);
+  setState(data.state, data.context_history);
   window.freehandSuggestions?.resume();
   // Focus the loaded conversation now, not after the stream handshake: the person may navigate while it connects.
   if (typeof document === "undefined" || document.activeElement === focusStart
@@ -5250,7 +5252,7 @@ const rewind = guard(async (n, text) => {
   const done = await api(`/api/sessions/${id}/rewind`, { n, what: choice.what, force: choice.force });
   if (!current()) return;
   if (done.conversation) drawHistory(done.history);
-  setState(done.state);
+  setState(done.state, done.context_history);
   if (done.text) restoreUserMessage(done.text);
   if (done.pictures && done.pictures.length) await attachStored(done.pictures);   // its images, back with it
   if (!current()) return;
@@ -5284,7 +5286,7 @@ const tryAgain = guard(async (n, text) => {
   const done = await api(at("rewind"), { n, what: "conversation" });
   if (!current()) return;
   drawHistory(done.history);
-  setState(done.state);
+  setState(done.state, done.context_history);
   const pictures = done.pictures || [];
   view.sentPics = pictures.length ? pictures.map((name) => authURL(`/api/sessions/${view.session}/images/${name}`)) : null;
   const sentState = view.state;

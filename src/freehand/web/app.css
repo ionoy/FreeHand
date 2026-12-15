@@ -280,6 +280,21 @@ main { position: relative; display: flex; flex-direction: column; min-width: 0; 
 #head h1.archived::after { content: "archived"; margin-left: 8px; font-size: 11.5px; font-weight: 400;
                            color: var(--faint); border: 1px solid var(--hair); border-radius: 5px; padding: 0 5px; }
 .head-tools { margin-left: auto; display: flex; align-items: center; gap: 4px; flex: none; }
+#context-graph { position: relative; width: clamp(64px, 22cqw, 150px); margin-right: 6px; cursor: crosshair;
+                 -webkit-app-region: no-drag; color: var(--violet); border-radius: 4px; }
+#context-graph svg { display: block; width: 100%; height: 32px; fill: currentColor; }
+#context-graph path { fill: none; vector-effect: non-scaling-stroke; }
+#context-graph .guides { stroke: var(--hair); }
+#context-graph .area { fill: currentColor; opacity: .1; }
+#context-graph .usage { stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; }
+#context-graph .compactions { stroke: var(--red); stroke-width: 1.5; }
+#context-graph .cursor { stroke: var(--muted); stroke-dasharray: 2 2; }
+#context-graph [role="tooltip"] { position: absolute; top: calc(100% + 6px); right: -32px; z-index: 6;
+  padding: 8px 11px; background: var(--raised); border: 1px solid var(--hair); box-shadow: var(--shadow);
+  border-radius: 9px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums;
+  pointer-events: none; white-space: nowrap; }
+#context-graph b { display: block; font-size: 13px; font-weight: 500; color: var(--ink); }
+#context-graph .compacted { color: var(--red); }
 #menu { display: none; }
 #log { flex: 1; overflow-y: auto; padding: 20px 32px 32px; min-height: 0; }
 #log > * { max-width: 760px; margin-left: auto; margin-right: auto; }

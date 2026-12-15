@@ -421,6 +421,26 @@ def text_size(value: Any) -> tuple[int, int]:
     return len(json.dumps(strip(value), ensure_ascii=False)), images
 
 
+def context_sample(entry: dict[str, Any]) -> dict[str, Any] | None:
+    kind = entry.get("kind")
+    if kind == "model_call" and entry.get("purpose") != "compaction":
+        tokens = entry.get("input_tokens")
+    elif kind == "compaction":
+        tokens = entry.get("estimated_tokens_after")
+    elif kind == "transcript_edit":
+        tokens = entry.get("tokens_after_est")
+    else:
+        return None
+    if not tokens or not entry.get("ts"):
+        return None
+    sample = {"at": entry["ts"], "tokens": tokens, "window": entry.get("context_window")}
+    if kind != "model_call":
+        sample["estimated"] = True
+    if kind == "compaction":
+        sample["compacted_from"] = entry.get("tokens_before")
+    return sample
+
+
 def estimate_tokens(t0: int, before: list[Any], after: list[Any]) -> tuple[int | None, int, int]:
     """The context after an edit, from the context before it (*t0* tokens): text scaled by its size, images counted.
     Returns (estimate, images before, images after)."""
@@ -921,8 +941,13 @@ class Agent:
 
     def journal(self, kind: str, **fields: Any) -> None:
         rec = {"ts": round(now(), 3), "turn": self.meta["turn"], "kind": kind, **fields}
+        if kind in ("model_call", "compaction", "transcript_edit"):
+            rec["context_window"] = self.cfg.get("context_window")
         with open(self.log_dir / "journal.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        sample = context_sample(rec)
+        if sample:
+            self.observe("context_sample", **sample)
 
     def load_config(self) -> None:
         p = self.h / "config.json"

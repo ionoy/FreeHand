@@ -83,7 +83,7 @@ def edit_event(data: dict[str, Any], you: bool) -> dict[str, Any]:
             "tokens_before": before, "tokens_after": after}
 
 
-def history(d: Path) -> list[dict[str, Any]]:
+def history(d: Path, *, context: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """The session so far as the events an interface shows, from its journal. "at" is when each happened, where the
     journal says: how long a turn took is read from it."""
     out: list[dict[str, Any]] = []
@@ -96,6 +96,8 @@ def history(d: Path) -> list[dict[str, Any]]:
         if ev.get("kind") == "user" and int(ev.get("images") or 0):
             pictures[ev.get("ts")] = [p.name for p in (next(stored, None) for _ in range(int(ev["images"]))) if p]
     for e in export.timeline(d):
+        if context is not None and e.get("context"):
+            context.append(e["context"])
         k = e["kind"]
         if k == "user":
             entry = {"type": "user", "text": e["text"], "queued": bool(e.get("queued")), "images": e.get("images", 0),
@@ -311,6 +313,11 @@ class Controller:
                 "undo_off": self.snaps.disabled, "queued": queued,
                 "queued_messages": waiting, "pending": dict(self.pending)}
 
+    def conversation(self) -> dict[str, Any]:
+        samples: list[dict[str, Any]] = []
+        shown = history(self.dir, context=samples)
+        return {"history": shown, "context_history": samples}
+
     def invalidate_suggestion(self, *, persist: bool = True) -> None:
         self.suggestions.cancel()
         self.suggestion_turn = None
@@ -386,7 +393,7 @@ class Controller:
                 if self.busy or self.closed:
                     continue
                 try:
-                    shown = history(self.dir)
+                    conversation = self.conversation()
                 except (OSError, ValueError):      # a line half written as it was read: looked at again next time
                     continue
                 self.invalidate_suggestion(persist=False)
@@ -395,9 +402,9 @@ class Controller:
                 if not now:
                     self.agent.sync()
                     self.fresh = self.fresh and not self.agent.items
-                asks = [e for e in shown if e["type"] == "user" and not e.get("queued")]
+                asks = [e for e in conversation["history"] if e["type"] == "user" and not e.get("queued")]
                 self.elsewhere_since = ((asks[-1].get("at") if asks else None) or time.time()) if now else None
-                self.emit({"type": "external", "state": self.state(), "history": shown, "done": was and not now})
+                self.emit({"type": "external", "state": self.state(), **conversation, "done": was and not now})
 
     def observe(self, kind: str, data: dict[str, Any]) -> None:
         if kind == "model_call":
@@ -426,6 +433,8 @@ class Controller:
             if data["name"] in ("bash", "powershell"):
                 output, ok, status = ui.bash_parts(output)
             self.emit({"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok, "status": status})
+        elif kind == "context_sample":
+            self.emit({"type": kind, **data})
         elif kind == "compaction_start":
             self.emit({"type": kind})
         elif kind in ("compaction", "compaction_failed"):

@@ -135,10 +135,30 @@ def test_a_session_is_created_run_and_read_back_through_the_api(tmp_path, client
     assert times == sorted(times) and times[0] > 1e9
     assert data["state"]["model"] == state["model"]
     assert data["state"]["title"] == "make a file" and data["state"]["model_calls"] == 2
+    samples = data["context_history"]
+    assert [s["tokens"] for s in samples] == [1000, 1001]
+    assert all(s["window"] == data["state"]["context_window"] for s in samples)
+    live = [e for e in seen if e["type"] == "context_sample"]
+    assert [{k: e[k] for k in ("at", "tokens", "window")} for e in live] == samples
     status, state = client.request("/api/state")
     assert [s["id"] for s in state["sessions"]] == [sid]
     records = json.loads((session.sessions_dir() / sid / "messages.json").read_text())
     assert records[0]["text"] == "make a file" and records[0]["items"] == 0      # what Esc Esc goes back to
+
+
+def test_context_history_follows_conversation_rewinds(client):
+    session.set_trust(client.hub.cwd, True)
+    sid = client.request("/api/sessions", {})[1]["id"]
+    c = client.hub.controller(sid)
+    c.agent.journal("user", text="first")
+    c.agent.journal("model_call", input_tokens=100)
+    c.agent.journal("user", text="second")
+    c.agent.journal("compaction", tokens_before=200, estimated_tokens_after=80)
+    c.agent.journal("model_call", input_tokens=120)
+    c.agent.journal("rewind", users=1)
+    c.agent.journal("user", text="replacement")
+    c.agent.journal("model_call", input_tokens=150)
+    assert [s["tokens"] for s in c.conversation()["context_history"]] == [100, 150]
 
 
 def test_a_long_first_message_names_its_session_up_to_a_word_with_an_ellipsis():

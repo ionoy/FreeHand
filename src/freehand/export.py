@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from freehand import __version__, session
-from freehand.runtime.agent import image_mime
+from freehand.runtime.agent import context_sample, image_mime
 
 MAX_OUTPUT_LINES = 400
 
@@ -138,12 +138,14 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
                 yield pending
                 pending = None
         elif kind == "transcript_edit":
-            yield {"kind": "edit", "you": ev.get("when") == "between turns", "before": ev.get("items_before"),
-                   "after": ev.get("items_after"), "tokens_before": ev.get("tokens_before"),
+            yield {"kind": "edit", "context": context_sample(ev), "you": ev.get("when") == "between turns",
+                   "before": ev.get("items_before"), "after": ev.get("items_after"),
+                   "tokens_before": ev.get("tokens_before"),
                    "tokens_after_est": ev.get("tokens_after_est"), "images_before": ev.get("images_before"),
                    "images_after": ev.get("images_after"), "viewed": ev.get("viewed")}
         elif kind in ("compaction", "compaction_failed"):
-            yield {"kind": kind, **{k: ev.get(k) for k in ("tokens_before", "estimated_tokens_after", "error", "archive")}}
+            keys = ("tokens_before", "estimated_tokens_after", "error", "archive")
+            yield {"kind": kind, "context": context_sample(ev), **{k: ev.get(k) for k in keys}}
         elif kind == "interrupt":
             yield {"kind": "interrupt", "ts": ev.get("ts")}
         elif kind == "reasoning":
@@ -158,7 +160,8 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
             yield {"kind": "turn_end", "status": ev.get("status"), "summary": ev.get("summary", ""),
                    "ts": ev.get("ts")}
         elif kind == "model_call":
-            yield {"kind": "step", **{k: ev.get(k) for k in ("model", "input_tokens", "cached_tokens", "output_tokens")}}
+            keys = ("model", "input_tokens", "cached_tokens", "output_tokens")
+            yield {"kind": "step", "context": context_sample(ev), **{k: ev.get(k) for k in keys}}
     if pending:
         yield pending
 
