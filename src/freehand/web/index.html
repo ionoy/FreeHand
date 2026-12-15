@@ -81,13 +81,13 @@
         <h1 id="title" title="Rename (Enter or F2)" tabindex="0">New conversation</h1>
       </div>
       <div class="head-tools">
-        <div id="context-graph" role="slider" tabindex="0" aria-label="Context window" aria-valuemin="0" hidden>
-          <svg viewBox="0 0 150 32" preserveAspectRatio="none" aria-hidden="true">
-            <path class="guides" d="M3 3H147M3 29H147"/>
+        <div id="context-graph" role="slider" tabindex="0" aria-label="Context window" hidden>
+          <svg aria-hidden="true">
+            <path class="guides"/>
             <path class="area"/><path class="usage"/><path class="compactions"/>
-            <path class="cursor"/><circle r="2.5"/>
+            <path class="cursor"/><path class="point"/>
           </svg>
-          <span role="tooltip" hidden><span>Context window</span> · <time></time><b></b>
+          <span role="tooltip" hidden><span>Context window</span> <span class="request"></span> · <time></time><b></b>
             <span class="compacted" hidden>Automatic compaction</span></span>
         </div>
         <button id="more" class="icon" type="button" title="Session menu" aria-label="Session menu"
