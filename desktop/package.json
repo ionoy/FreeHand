@@ -23,6 +23,7 @@
   },
   "build": {
     "appId": "com.microsoft.freehand",
+    "afterAllArtifactBuild": "./scripts/windows-launcher.js",
     "files": [
       "main.js",
       "preload.js",

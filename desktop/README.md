@@ -46,9 +46,17 @@ uv sync --locked
 cd desktop
 npm ci
 npm start                         # run the checkout, no installer needed
+npm run app                       # build a local copy and update the taskbar launcher
 npm run dist -- --publish never   # build the bundled CLI and per-user NSIS installer
 node scripts/smoke.js ./dist/win-unpacked/Freehand.exe
 ```
+
+For a **taskbar pin that follows local builds**, close any open Freehand window, run `desktop/dist/Freehand.exe`,
+then right-click the running app on the taskbar and choose **Pin to taskbar**. Pin it once, not the copy inside
+`win-unpacked`. Both `npm run app` and `npm run dist` point the launcher at the last successful Windows build,
+including builds with a custom output directory. `npm run app` builds in a new timestamped folder by default so
+you can rebuild while the old copy is running. Close and reopen the window to switch; an existing window is
+focused instead of replaced. Keep `Freehand.latest` beside the launcher and keep the build it points to.
 
 Run `desktop/dist/Freehand-<version>-windows-x64.exe` to install, or launch `desktop/dist/win-unpacked/Freehand.exe`
 without installing. The built app includes Python and the CLI; Node and `uv` are only needed to build from source.

@@ -11,6 +11,12 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
+const LAUNCHER = process.platform === "win32" && app.isPackaged && process.env.FREEHAND_LAUNCHER;
+const LOCAL_APP_ID = "com.microsoft.freehand.local";
+if (LAUNCHER) {
+  delete process.env.FREEHAND_LAUNCHER;
+  app.setAppUserModelId(LOCAL_APP_ID);
+}
 const ICON = path.join(__dirname, "build", "icon.png");
 // macOS draws an icon as it is given, so the Dock's has the margin every Mac icon has; the full one would look large
 const DOCK_ICON = path.join(__dirname, "build", "icon-mac.png");
@@ -225,6 +231,10 @@ function createWindow(url) {
     webPreferences: { preload: path.join(__dirname, "preload.js"), contextIsolation: true, nodeIntegration: false,
                       sandbox: true },
   });
+  if (LAUNCHER) {
+    win.setAppDetails({ appId: LOCAL_APP_ID, appIconPath: LAUNCHER,
+      relaunchCommand: `"${LAUNCHER}"`, relaunchDisplayName: "Freehand" });
+  }
   if (!app.isPackaged) {
     require("./development").install(win.webContents.session,
       path.join(__dirname, "..", "src", "freehand", "web"), () => allowedOrigin);

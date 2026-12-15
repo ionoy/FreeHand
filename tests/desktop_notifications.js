@@ -8,6 +8,7 @@ const platform = process.argv[2];
 assert.ok(["darwin", "linux", "win32"].includes(platform));
 const badges = [], listeners = new Map(), sent = [], notices = [];
 let window, desktop;
+const launcher = String.raw`C:\Local Builds\Freehand.exe`;
 
 class FakeWindow extends EventEmitter {
   constructor(options = {}) {
@@ -23,6 +24,7 @@ class FakeWindow extends EventEmitter {
     this.bounds = null;
     this.webContents.setWindowOpenHandler = () => {};
   }
+  setAppDetails(details) { this.appDetails = details; }
   isFocused() { return this.focused; }
   isMinimized() { return this.minimized; }
   restore() { this.minimized = false; }
@@ -49,12 +51,13 @@ const screen = {
 };
 
 const app = {
+  setAppUserModelId(id) { this.appId = id; },
   isPackaged: true, getPath: () => "/unused",
   requestSingleInstanceLock: () => false, quit() {},
   ...(platform === "darwin" ? { dock: { setBadge: (value) => badges.push(value) } } : {}),
 };
 const context = vm.createContext({
-  __dirname: root, URL, process: { env: {}, platform },
+  __dirname: root, URL, process: { env: { FREEHAND_LAUNCHER: launcher }, platform },
   require(name) {
     if (name === "electron") return {
       app, BrowserWindow: FakeWindow, screen,
@@ -90,6 +93,13 @@ desktop.attention();
 desktop.focus();
 assert.deepEqual(badges, [], "no window means no notification badge");
 vm.runInContext("createWindow('http://127.0.0.1:8123/')", context, { timeout: 1000 });
+if (platform === "win32") {
+  assert.ok(app.appId);
+  assert.equal(window.appDetails.appId, app.appId);
+  assert.equal(window.appDetails.relaunchCommand, `"${launcher}"`);
+  assert.equal(window.appDetails.appIconPath, launcher);
+  assert.equal(context.process.env.FREEHAND_LAUNCHER, undefined);
+} else assert.equal(window.appDetails, undefined);
 for (let count = 1; count <= 12; count++) {
   desktop.attention();
   if (app.dock) assert.equal(badges.at(-1), String(count), "show the count, including multiple digits, not a dot");
