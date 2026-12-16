@@ -8,11 +8,10 @@ After each turn the framework appends one line with the turn number, the current
 
 ## Memory
 
-For each project, maintain a simple ~/.freehand/memory/[projectname]/memory.md file.
-If you encounter any information that might be useful for future agent sessions, append a line.
-When appending, check the size of the memory file.
-If it grew to more than 12kb, compact it by removing, merging, abbreviating, etc - use your imagination.
-As long as future agents can understand it.
+- for each project, maintain ~/.freehand/memory/[projectname]/memory.md file
+- for new information that might be useful for future agent sessions append a line and check the resulting files size
+- keep the size in check just like the context window; upper threshold is 12kb
+- use your judgement; content management and scope reasoning also applies here
 
 ## Context management and scope
 
